@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections import defaultdict
 
@@ -76,6 +77,15 @@ def cmd_assign(args):
               ["class", "genomes", "length", *samples])
 
 
+def read_groups(path):
+    """sample -> group from a samples table with an optional `group` column."""
+    if not path:
+        return None
+    from .seqio import read_tsv
+    return {r["sample"].strip(): (r.get("group") or "").strip() for r in read_tsv(path)
+            if r.get("sample")}
+
+
 def cmd_discover(args):
     samples, rows, reads = discover(
         args.alignments, args.counts, args.libraries, args.genomes, args.contigs,
@@ -86,7 +96,11 @@ def cmd_discover(args):
         background_flank=args.background_flank, satellite_distance=args.satellite_distance,
         satellite_fraction=args.satellite_fraction, min_isolation=args.min_isolation,
         five_filter=args.five_filter, min_five_fraction=args.min_five_fraction,
-        five_jitter=args.five_jitter)
+        five_jitter=args.five_jitter, exclude_structural=args.exclude_structural,
+        min_rpm_genome=args.min_rpm_genome, min_exact_fraction=args.min_exact_fraction,
+        groups=read_groups(args.samples_table), min_samples_scope=args.min_samples_scope,
+        cluster_gap=args.cluster_gap, transcript_gap=args.transcript_gap,
+        control_group=args.control_group, min_enrichment=args.min_enrichment)
     write_tsv(args.loci, rows, locus_columns(samples))
     write_tsv(args.reads, reads, READ_COLUMNS)
     write_fasta(args.fasta, rows)
@@ -134,7 +148,35 @@ def cmd_coverage(args):
     print(f"{n} covered positions on focus genomes")
 
 
+def parse_window(text: str) -> tuple[int, int]:
+    try:
+        a, b = (int(x) for x in text.split(","))
+    except ValueError:
+        sys.exit(f"--window must be UPSTREAM_NEG,DOWNSTREAM, e.g. --window=-200,100, got {text}")
+    if not a < 0 < b:
+        sys.exit(f"--window must run from a negative to a positive position, got {text}")
+    return a, b
+
+
+def cmd_regions_bacterial(args):
+    from .targets.regions import bacterial_windows, write_regions
+    if not (args.genome and args.annotation):
+        sys.exit("--mode bacterial needs --genome and --annotation (GFF3 with CDS features)")
+    circular = (set(filter(None, args.circular_contigs.split(","))) if args.circular_contigs
+                else args.topology == "circular")
+    stats: dict = {}
+    regions = bacterial_windows(args.genome, args.annotation, parse_window(args.window),
+                                circular, args.min_window, stats)
+    write_regions(args.out, regions)
+    print(f"{stats['windows']} start-codon windows from {stats['cds']} CDS "
+          f"({stats['clipped']} cut at contig ends, {stats['wrapped']} across the origin; "
+          f"skipped: {stats['partial']} without start codon, {stats['pseudo']} pseudo, "
+          f"{stats['too_short']} too short, {stats['no_contig']} contig not in the FASTA)")
+
+
 def cmd_regions(args):
+    if args.mode == "bacterial":
+        return cmd_regions_bacterial(args)
     from .targets.regions import regions_from_genome, regions_from_transcripts, write_regions
     wanted = args.regions.split(",")
     if args.genome:
@@ -161,7 +203,8 @@ def cmd_decoys(args):
     from .targets.pipeline import read_candidates
     from .targets.shuffle import make_decoys
     candidates = [(cid, seq) for cid, _, seq in read_candidates(args.candidates)]
-    decoys = make_decoys(candidates, args.n, parse_seed(args.seed), args.random_seed)
+    decoys = make_decoys(candidates, args.n, parse_seed(args.seed), args.random_seed,
+                         keep_seed=args.keep_seed, mode=args.decoy_mode)
     with open_text(args.out, "wt") as fh:
         for did, _, seq in decoys:
             fh.write(f">{did}\n{seq}\n")
@@ -186,34 +229,73 @@ def cmd_sites(args):
 def cmd_score_sites(args):
     from .targets.pipeline import read_candidates, read_decoys
     from .targets.regions import read_regions
-    from .targets.score import run, write_scored
+    from .targets.predictors import as_tuple, resolve_predictors
+    from .targets.score import ScoreConfig, run_scoring, write_scores
+    temperature = args.temperature
+    if temperature is None:
+        temperature = 37.0
+        print("WARNING: --temperature not set, using 37 C. Set the temperature of the system you "
+              "study (e.g. 25-28 C for many invertebrates and insect cells).", file=sys.stderr)
+    genomes = set(filter(None, args.genomes.split(","))) if args.genomes else set()
+    candidates = [(cid, seq) for cid, genome, seq in read_candidates(args.candidates)
+                  if not genomes or not genome or genome in genomes]
+    ids = {cid for cid, _ in candidates}
+    decoys = [d for d in read_decoys(args.decoys) if d[1] in ids] if args.decoys else []
+    classes = args.classes.split(",") if args.classes else None
+    try:
+        chosen = resolve_predictors(args.mode, args.predictors)
+    except ValueError as exc:
+        sys.exit(f"score-sites: {exc}")
+    cfg = ScoreConfig(
+        predictors=chosen, mode=args.mode,
+        support_from=as_tuple(args.support_from) if args.support_from is not None else None,
+        prefilter_by=args.prefilter_by,
+        prefilter_keep_classes=as_tuple(args.prefilter_keep_classes) or (),
+        report_dir=args.report_dir or (os.path.dirname(os.path.abspath(args.sites))
+                                       if args.sites else ""),
+        score_weak_sites=args.score_weak_sites, temperature=temperature,
+        intarna_flank=args.intarna_flank, rnahybrid_flank=args.rnahybrid_flank,
+        intarna_prefilter=args.intarna_prefilter, timeout=args.timeout,
+        rnahybrid_require_site=not args.rnahybrid_any_duplex, resume=not args.no_resume,
+        calibrate_samples=args.calibrate_samples, workers=args.workers, fdr=args.fdr,
+        rnahybrid_batch=args.rnahybrid_batch, intarna_batch=args.intarna_batch)
+    result = run_scoring(candidates, decoys, read_regions(args.regions), parse_seed(args.seed),
+                         classes, cfg, args.workdir, args.dry_run)
+    if result is None:
+        return
+    _, site_rows, target_rows, curves = result
+    write_scores(site_rows, target_rows, curves, args.sites, args.targets, args.curves)
+    print(f"{len(site_rows)} scored sites, {len(target_rows)} targets, "
+          f"{sum(1 for r in site_rows if r['support'] > 0)} sites with support >= 1")
+
+
+def cmd_score_windows(args):
+    from .targets.bacterial import BacterialConfig, run_window_scoring, write_windows
+    from .targets.pipeline import read_candidates, read_decoys
+    from .targets.regions import read_regions
+    temperature = args.temperature
+    if temperature is None:
+        temperature = 37.0
+        print("WARNING: --temperature not set, using 37 C. Set the temperature of the system you "
+              "study (the growth temperature of the bacterium).", file=sys.stderr)
     genomes = set(filter(None, args.genomes.split(","))) if args.genomes else set()
     candidates = [(cid, seq) for cid, genome, seq in read_candidates(args.candidates)
                   if not genomes or not genome or genome in genomes]
     ids = {cid for cid, _ in candidates}
     decoys = [d for d in read_decoys(args.decoys) if d[1] in ids]
-    predictors = [p for p in args.predictors.split(",") if p]
-    classes = args.classes.split(",") if args.classes else None
-    regions = read_regions(args.regions)
-    if args.estimate:
-        from .targets.score import estimate
-        print(estimate(candidates, decoys, regions, parse_seed(args.seed), classes,
-                       args.score_weak_sites))
+    zone = tuple(int(x) for x in args.rbs_zone.split(","))
+    cfg = BacterialConfig(
+        temperature=temperature, seed_bp=args.seed_bp, no_seed=args.no_seed,
+        acc_window=args.acc_window, acc_length=args.acc_length, rbs_zone=zone,
+        workers=args.workers, fdr=args.fdr, timeout=args.timeout, resume=not args.no_resume)
+    result = run_window_scoring(candidates, decoys, read_regions(args.regions), cfg, args.workdir,
+                                args.dry_run)
+    if result is None:
         return
-    if not all((args.scored_sites, args.scored_targets, args.decoy_scores, args.curves)):
-        sys.exit("score-sites: --scored-sites, --scored-targets, --decoy-scores and --curves "
-                 "are required (unless --estimate)")
-    rows, targets, decoy_rows, curves, columns, classes, ranked = run(
-        candidates, decoys, regions, args.sites, predictors, parse_seed(args.seed),
-        classes, args.score_weak_sites, args.fdr, args.threads, args.temperature,
-        args.calibration_windows, args.random_seed)
-    write_scored(rows, targets, decoy_rows, curves, columns, classes, ranked,
-                 args.scored_sites, args.scored_targets, args.decoy_scores, args.curves)
-    scored = [r for r in rows if r["support"] != ""]
-    print(f"{len(scored)} of {len(rows)} sites scored, {len(decoy_rows)} decoy sites")
-    for n in range(len(ranked), 0, -1):
-        print(f"  sites with support >= {n} (q <= {args.fdr}): "
-              f"{sum(1 for r in scored if r['support'] >= n)}")
+    window_rows, target_rows, curves = result
+    write_windows(window_rows, target_rows, curves, args.windows, args.targets, args.curves)
+    print(f"{len(window_rows)} (candidate, window) rows, {len(target_rows)} targets, "
+          f"{sum(r['pass_fdr'] for r in window_rows)} windows with q <= {args.fdr}")
 
 
 def cmd_precursors(args):
@@ -239,7 +321,28 @@ def cmd_precursors(args):
           f"in one arm for {sum(1 for r in best if r['single_hairpin'] and r['in_arm'])}")
 
 
-def main(argv=None):
+def cmd_validate_targets(args):
+    from collections import defaultdict as dd
+    from .targets.regions import read_regions
+    from .targets.validate import ROW_COLUMNS, validate
+    targets = read_tsv(args.targets)
+    truth = read_tsv(args.truth)
+    universe = None
+    if args.regions:
+        genes = {r.gene for r in read_regions(args.regions)}
+        universe = dd(set)
+        for t in truth:
+            universe[t["candidate"]] = genes
+    rows, summary = validate(targets, truth, universe)
+    write_tsv(args.out, rows, ROW_COLUMNS)
+    print(f"{summary['found']}/{summary['pairs']} validated pairs have a scored site; "
+          f"AUC by predictor: {summary['auc']}")
+    for name, d in summary["detail"].items():
+        print(f"  {name}: median percentile {d['median_pct']}, "
+              f"in the top 5%: {d['top5']:.1%}, top 10%: {d['top10']:.1%}")
+
+
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="smithhunter", description=__doc__)
     p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -295,8 +398,17 @@ def main(argv=None):
     s.add_argument("--contigs", required=True)
     s.add_argument("--merge-gap", type=int, default=0)
     s.add_argument("--min-rpm", type=float, default=5.0)
-    s.add_argument("--min-count", type=float, default=1)
+    s.add_argument("--min-rpm-genome", type=float, default=0.0,
+                   help="also per million reads assigned to the locus' genome in the sample "
+                        "(0 = off); follows the load of a symbiont")
+    s.add_argument("--min-count", type=float, default=5)
     s.add_argument("--min-samples", type=int, default=None)
+    s.add_argument("--min-samples-scope", default="all", choices=["all", "group"],
+                   help="group: min_samples within at least one group of --samples-table "
+                        "(default group size - 1), for small RNAs of one sex / tissue / stage")
+    s.add_argument("--samples-table", default=None,
+                   help="samples.tsv with a `group` column (needed with --min-samples-scope group "
+                        "and --control-group)")
     s.add_argument("--no-peaks", action="store_true",
                    help="loci are whole blocks of overlapping reads (no 5' peak splitting)")
     s.add_argument("--peak-window", type=int, default=2)
@@ -304,6 +416,19 @@ def main(argv=None):
     s.add_argument("--background-flank", type=int, default=50)
     s.add_argument("--satellite-distance", type=int, default=10)
     s.add_argument("--satellite-fraction", type=float, default=0.1)
+    s.add_argument("--cluster-gap", type=int, default=0,
+                   help="peak loci overlapping or at most this far apart share a cluster_id "
+                        "(report only, the filters ignore it)")
+    s.add_argument("--transcript-gap", type=int, default=0,
+                   help="> 0: background loci of one strand at most this far apart are merged "
+                        "into 'transcript' loci (long or degraded small RNAs; report only, "
+                        "never candidates)")
+    s.add_argument("--control-group", default=None,
+                   help="group of --samples-table holding the control (symbiont-free) samples: "
+                        "expression is judged on the other samples, and enrichment is reported")
+    s.add_argument("--min-enrichment", type=float, default=0,
+                   help="with --control-group: mean RPM of the others / mean RPM of the controls "
+                        "(+1 read per library) at least this (0: report only)")
     s.add_argument("--n-thre", type=float, default=0.5)
     s.add_argument("--penalty", type=float, default=0.1)
     s.add_argument("--min-five", type=float, default=0.5, help="five-filter score: score > this")
@@ -315,6 +440,13 @@ def main(argv=None):
     s.add_argument("--five-jitter", type=int, default=1)
     s.add_argument("--min-three", type=float, default=0.0)
     s.add_argument("--min-isolation", type=float, default=0.5)
+    s.add_argument("--exclude-structural", default="none", choices=["none", "sense", "any"],
+                   help="drop loci overlapping structural RNAs (tRNA, rRNA, tmRNA, RNase P, SRP, "
+                        "6S, snoRNA...) on the same strand (sense) or either strand (any); needs "
+                        "the genome annotation")
+    s.add_argument("--min-exact-fraction", type=float, default=0.0,
+                   help="share of the locus reads aligned without mismatches (0 = off); low "
+                        "values flag reads of an organism missing from the reference")
     s.add_argument("--loci", required=True)
     s.add_argument("--reads", required=True)
     s.add_argument("--fasta", required=True)
@@ -357,6 +489,20 @@ def main(argv=None):
                    help="comma-separated: three_prime_UTR, five_prime_UTR, CDS, transcript")
     s.add_argument("--whole-if-missing", action="store_true",
                    help="use the whole transcript when the wanted regions are missing")
+    s.add_argument("--mode", choices=["ago", "bacterial"], default="ago",
+                   help="bacterial: one window around the start codon of every CDS "
+                        "(needs --genome and --annotation)")
+    s.add_argument("--window", default="-200,100",
+                   help="bacterial: UPSTREAM,DOWNSTREAM relative to the start codon (A = +1); "
+                        "write it with '=' (--window=-200,100)")
+    s.add_argument("--topology", choices=["linear", "circular"], default="linear",
+                   help="bacterial: windows of circular contigs continue across the origin, "
+                        "those of linear contigs are cut at the ends")
+    s.add_argument("--circular-contigs", default="",
+                   help="bacterial: comma-separated contigs that are circular (all others "
+                        "linear); replaces --topology")
+    s.add_argument("--min-window", type=int, default=30,
+                   help="bacterial: drop windows shorter than this after cutting at contig ends")
     s.add_argument("--out", required=True)
     s.set_defaults(func=cmd_regions)
 
@@ -365,6 +511,12 @@ def main(argv=None):
     s.add_argument("--n", type=int, default=20)
     s.add_argument("--seed", default="2-8")
     s.add_argument("--random-seed", type=int, default=1)
+    s.add_argument("--decoy-mode", choices=["shuffle", "keep_seed", "match_seed_gc"],
+                   default="shuffle",
+                   help="shuffle: whole sequence; match_seed_gc: whole sequence, seed with the "
+                        "real seed's G+C count; keep_seed: only 3' of the seed")
+    s.add_argument("--keep-seed", action="store_true",
+                   help="shuffle only the part 3' of the seed (decoys share the real seed sites)")
     s.add_argument("--out", required=True)
     s.set_defaults(func=cmd_decoys)
 
@@ -380,34 +532,100 @@ def main(argv=None):
     s.add_argument("--fdr", required=True)
     s.set_defaults(func=cmd_sites)
 
-    s = sub.add_parser("score-sites", help="IntaRNA / RNAhybrid scores of the seed sites, "
-                                           "decoy-based q-values, support")
+    s = sub.add_parser("score-sites",
+                       help="score seed sites with IntaRNA and RNAhybrid, q-values from decoys")
     s.add_argument("--candidates", required=True)
     s.add_argument("--decoys", required=True)
     s.add_argument("--regions", required=True)
-    s.add_argument("--sites", required=True, help="sites.tsv of the `sites` subcommand")
     s.add_argument("--genomes", default="", help="only candidates of these genomes")
     s.add_argument("--seed", default="2-8")
     s.add_argument("--classes", default="")
-    s.add_argument("--predictors", default="intarna,rnahybrid")
+    s.add_argument("--mode", default="ago", choices=["ago", "bacterial", "cross-kingdom"],
+                   help="interaction model; sets the default predictors (ago: IntaRNA and "
+                        "RNAhybrid, bacterial: IntaRNA only, cross-kingdom: both)")
+    s.add_argument("--predictors", default=None,
+                   help="comma list of predictors to COMPUTE (intarna,rnahybrid); a skipped one "
+                        "costs nothing and its columns stay empty. Default: by --mode")
+    s.add_argument("--support-from", default=None,
+                   help="comma list of predictors that COUNT when calling sites (default: all "
+                        "computed). Others are reported but ignored; calls are the union")
+    s.add_argument("--prefilter-by", default="rnahybrid", choices=["rnahybrid"],
+                   help="predictor that decides which sites IntaRNA scores when "
+                        "--intarna-prefilter < 1")
+    s.add_argument("--prefilter-keep-classes", default="",
+                   help="comma list of site classes that IntaRNA always scores in full despite "
+                        "the prefilter, e.g. 8mer")
+    s.add_argument("--report-dir", default=None,
+                   help="where predictor_report.tsv and prefilter_summary.tsv go "
+                        "(default: the directory of --sites)")
     s.add_argument("--score-weak-sites", action="store_true",
-                   help="also score 6mer and offset-6mer sites (many more sites)")
-    s.add_argument("--fdr", type=float, default=0.05, help="q-value threshold of `support`")
+                   help="also score 6mer and offset-6mer sites (many more runs)")
     s.add_argument("--temperature", type=float, default=None,
-                   help="IntaRNA temperature in Celsius (default 37; RNAhybrid has none)")
-    s.add_argument("--calibration-windows", type=int, default=2000,
-                   help="windows of the target regions used by RNAcalibrate "
-                        "(0: no calibration, RNAhybrid ranked by MFE)")
-    s.add_argument("--random-seed", type=int, default=1)
-    s.add_argument("--threads", type=int, default=1)
-    s.add_argument("--estimate", action="store_true",
-                   help="print the sites to score per class and a rough run time, then stop")
-    s.add_argument("--scored-sites", default="")
-    s.add_argument("--scored-targets", default="")
-    s.add_argument("--decoy-scores", default="")
-    s.add_argument("--curves", default="")
+                   help="deg C of the interaction (IntaRNA); set it for the organism: 37 is "
+                        "wrong for most invertebrates and bacteria outside the host")
+    s.add_argument("--intarna-flank", type=int, default=100)
+    s.add_argument("--rnahybrid-batch", type=int, default=2000,
+                   help="sites per RNAhybrid process (0: one process per site); same numbers")
+    s.add_argument("--intarna-batch", type=int, default=50,
+                   help="windows per IntaRNA process (0: one process per site); same numbers")
+    s.add_argument("--intarna-prefilter", type=float, default=1.0,
+                   help="<1: IntaRNA only on this best share of sites by RNAhybrid MFE "
+                        "(per class, same rule for real and decoy sites)")
+    s.add_argument("--rnahybrid-flank", type=int, default=15)
+    s.add_argument("--timeout", type=float, default=300,
+                   help="seconds per IntaRNA / RNAhybrid call; a hang counts as a failed site")
+    s.add_argument("--no-resume", action="store_true",
+                   help="ignore checkpoints in the work directory and score everything again")
+    s.add_argument("--rnahybrid-any-duplex", action="store_true",
+                   help="keep RNAhybrid duplexes that do not cover the seed of the site")
+    s.add_argument("--calibrate-samples", type=int, default=1000,
+                   help="RNAcalibrate sample size per small RNA; 0 uses the 3utr_human preset")
+    s.add_argument("--fdr", type=float, default=0.05)
+    s.add_argument("--workers", type=int, default=1)
+    s.add_argument("--workdir", default=".", help="scratch directory (must not be /tmp)")
+    s.add_argument("--dry-run", action="store_true", help="only count the sites to score")
+    s.add_argument("--sites", help="scored sites table")
+    s.add_argument("--targets", help="scored targets table")
+    s.add_argument("--curves", help="FDR curves table")
     s.set_defaults(func=cmd_score_sites)
 
+    s = sub.add_parser("score-windows",
+                       help="bacterial mode: IntaRNA of every small RNA and decoy against every "
+                            "start-codon window, q-values per best interaction of a window")
+    s.add_argument("--candidates", required=True)
+    s.add_argument("--decoys", required=True)
+    s.add_argument("--regions", required=True, help="regions.tsv made with --mode bacterial")
+    s.add_argument("--genomes", default="", help="only candidates of these genomes")
+    s.add_argument("--temperature", type=float, default=None,
+                   help="deg C of the interaction: the growth temperature of the study")
+    s.add_argument("--seed-bp", type=int, default=7,
+                   help="IntaRNA seed: base pairs, at any position (6-7 usual)")
+    s.add_argument("--no-seed", action="store_true", help="IntaRNA --noSeed")
+    s.add_argument("--acc-window", type=int, default=150, help="IntaRNA --tAccW")
+    s.add_argument("--acc-length", type=int, default=100, help="IntaRNA --tAccL")
+    s.add_argument("--rbs-zone", default="-20,-1",
+                   help="positions relative to the start codon counted as the RBS zone "
+                        "(hit_rbs); use --rbs-zone=-20,-1")
+    s.add_argument("--timeout", type=float, default=300,
+                   help="seconds per IntaRNA call; a hang counts as a failed window")
+    s.add_argument("--no-resume", action="store_true",
+                   help="ignore the checkpoint in the work directory")
+    s.add_argument("--fdr", type=float, default=0.05)
+    s.add_argument("--workers", type=int, default=1)
+    s.add_argument("--workdir", default=".", help="scratch directory (must not be /tmp)")
+    s.add_argument("--dry-run", action="store_true", help="only count the IntaRNA runs")
+    s.add_argument("--windows", help="scored windows table")
+    s.add_argument("--targets", help="scored targets table")
+    s.add_argument("--curves", help="FDR curves table")
+    s.set_defaults(func=cmd_score_windows)
+
+    s = sub.add_parser("validate-targets",
+                       help="rank of validated small RNA -> gene pairs among scored targets")
+    s.add_argument("--targets", required=True, help="targets_scored.tsv")
+    s.add_argument("--truth", required=True, help="TSV with columns candidate, gene[, note]")
+    s.add_argument("--regions", default="", help="regions.tsv: all its genes count as ranked")
+    s.add_argument("--out", required=True)
+    s.set_defaults(func=cmd_validate_targets)
 
     s = sub.add_parser("precursors", help="fold two windows around each candidate (RNAfold)")
     s.add_argument("--loci", required=True, help="loci.tsv of module A (coordinates)")
@@ -445,8 +663,11 @@ def main(argv=None):
     s.add_argument("--contigs", required=True)
     s.add_argument("--out", required=True)
     s.set_defaults(func=cmd_coverage)
+    return p
 
-    args = p.parse_args(argv)
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     args.func(args)
 
 
