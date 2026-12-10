@@ -170,3 +170,12 @@ def test_transcript_loci_are_quantified_but_never_candidates(tmp_path):
     assert len(rows) == 4 and len(tx) == 1
     assert tx[0]["total_count"] == 60 and tx[0]["expression_pass"] == 1
     assert tx[0]["pass"] == 0 and tx[0]["cluster_id"] == ""
+
+
+def test_min_enrichment_defaults_to_two_with_a_control_group():
+    from smithhunter.settings import effective
+    assert effective({})["loci.min_enrichment"] == 0
+    assert effective({"loci": {"control_group": "tet"}})["loci.min_enrichment"] == 2
+    assert effective({"loci": {"control_group": "tet", "min_enrichment": 0}})["loci.min_enrichment"] == 0
+    args = discover_args({"loci": {"control_group": "tet"}}, "samples.tsv")
+    assert args[args.index("--min-enrichment") + 1] == "2"

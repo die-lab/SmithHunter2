@@ -71,7 +71,8 @@ loci:
   transcript_gap: 0      # > 0: background fragments this close form 'transcript' loci (report only)
   control_group: null    # group (samples table) of symbiont-free controls: expression judged on
                          # the other samples, `enrichment` reported
-  min_enrichment: 0      # with control_group: mean RPM others / controls (+1 read per library)
+  min_enrichment: null   # with control_group: mean RPM others / controls (+1 read per library)
+                         # must reach this; null -> 2 with a control_group, else 0 (off)
   multimap: fractional   # fractional | unique (within one genome)
   min_rpm: 5             # reads per million (library total) in one sample
   min_count: 5           # and at least this many reads above background in that sample

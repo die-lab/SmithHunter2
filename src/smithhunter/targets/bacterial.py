@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 from itertools import accumulate
 
 from ..seqio import write_tsv
+from .ranking import add_ranks
 from . import intarna
 from .fdr import qvalues
 from .regions import Region
@@ -425,6 +426,7 @@ def summarise_targets(rows):
                     "hit_region": top.get("hit_region", ""), "rel_start": top.get("rel_start", ""),
                     "rel_end": top.get("rel_end", ""), "hit_rbs": top.get("hit_rbs", ""),
                     "windows_q_pass": sum(r["pass_fdr"] for r in rs)})
+    add_ranks(out, "best_intarna_E", site_count=False)
     out.sort(key=lambda r: (r["candidate"], r["best_intarna_q"] == "",
                             r["best_intarna_q"] if r["best_intarna_q"] != "" else 1.0))
     return out
@@ -439,7 +441,7 @@ WINDOW_COLUMNS = ["candidate", "region_id", "transcript", "gene", "region", "con
                   "intarna_q_cand", "pass_fdr"]
 TARGET_COLUMNS = ["candidate", "transcript", "gene", "scored_sites", "best_intarna_E",
                   "best_intarna_q", "best_intarna_q_cand", "hit_region", "rel_start", "rel_end",
-                  "hit_rbs", "windows_q_pass"]
+                  "hit_rbs", "windows_q_pass", "energy_rank", "energy_percentile", "genes_ranked"]
 CURVE_COLUMNS = ["predictor", "site_class", "threshold", "real_sites",
                  "decoy_sites_per_candidate", "fdr"]
 

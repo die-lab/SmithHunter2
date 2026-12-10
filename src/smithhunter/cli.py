@@ -14,6 +14,7 @@ from .collapse import collapse, write_outputs
 from .loci import READ_COLUMNS, discover, locus_columns, write_fasta
 from .reference import build_reference, parse_genomes, write_tables
 from .seqio import open_text, read_fasta_names, read_tsv, write_tsv
+from .settings import DEFAULT_MIN_ENRICHMENT
 
 
 def cmd_collapse(args):
@@ -100,7 +101,9 @@ def cmd_discover(args):
         min_rpm_genome=args.min_rpm_genome, min_exact_fraction=args.min_exact_fraction,
         groups=read_groups(args.samples_table), min_samples_scope=args.min_samples_scope,
         cluster_gap=args.cluster_gap, transcript_gap=args.transcript_gap,
-        control_group=args.control_group, min_enrichment=args.min_enrichment)
+        control_group=args.control_group,
+        min_enrichment=(args.min_enrichment if args.min_enrichment is not None
+                        else DEFAULT_MIN_ENRICHMENT if args.control_group else 0.0))
     write_tsv(args.loci, rows, locus_columns(samples))
     write_tsv(args.reads, reads, READ_COLUMNS)
     write_fasta(args.fasta, rows)
@@ -321,6 +324,15 @@ def cmd_precursors(args):
           f"in one arm for {sum(1 for r in best if r['single_hairpin'] and r['in_arm'])}")
 
 
+def cmd_summary(args):
+    from .summary import run
+    try:
+        n = run(args.loci, args.candidates, args.target_set, args.precursors, args.out, args.top)
+    except ValueError as err:
+        sys.exit(f"summary: {err}")
+    print(f"{n} candidates summarised in {args.out}")
+
+
 def cmd_validate_targets(args):
     from collections import defaultdict as dd
     from .targets.regions import read_regions
@@ -426,9 +438,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--control-group", default=None,
                    help="group of --samples-table holding the control (symbiont-free) samples: "
                         "expression is judged on the other samples, and enrichment is reported")
-    s.add_argument("--min-enrichment", type=float, default=0,
+    s.add_argument("--min-enrichment", type=float, default=None,
                    help="with --control-group: mean RPM of the others / mean RPM of the controls "
-                        "(+1 read per library) at least this (0: report only)")
+                        "(+1 read per library) at least this (0: report only; default 2 with "
+                        "--control-group, else 0)")
     s.add_argument("--n-thre", type=float, default=0.5)
     s.add_argument("--penalty", type=float, default=0.1)
     s.add_argument("--min-five", type=float, default=0.5, help="five-filter score: score > this")
@@ -655,6 +668,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--mqc-funnel", default="", help="MultiQC custom content table")
     s.add_argument("--mqc-origin", default="", help="MultiQC custom content bar graph")
     s.set_defaults(func=cmd_funnel)
+
+    s = sub.add_parser("summary", help="one row per candidate: module A locus, module B "
+                                       "target ranks and calls, precursor")
+    s.add_argument("--loci", required=True, help="discovery/loci.tsv")
+    s.add_argument("--candidates", required=True, help="candidates FASTA (its ids are the rows)")
+    s.add_argument("--target-set", action="append", default=[], metavar="NAME=DIR",
+                   help="results/targets/NAME (repeat for each set)")
+    s.add_argument("--precursors", default="", help="precursors/precursors.tsv (optional)")
+    s.add_argument("--top", type=int, default=10, help="genes listed per ranking")
+    s.add_argument("--out", required=True)
+    s.set_defaults(func=cmd_summary)
 
     s = sub.add_parser("coverage", help="depth and 5' ends per position of focus genomes")
     s.add_argument("--alignments", required=True)

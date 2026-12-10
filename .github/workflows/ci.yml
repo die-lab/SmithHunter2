@@ -70,6 +70,16 @@ jobs:
           grep -q "outcome as expected: .* (100%)" summary.txt
           grep -q "Planted target sites found with their class (or better): 25/25" summary.txt
           grep -q "Planted hairpins found .*: 1/1" summary.txt
+      - name: Per-candidate summary and module B plots (rule summary) on the clean library
+        run: |
+          micromamba create -y -q -n plots -f workflow/envs/r.yaml
+          export PATH="$MAMBA_ROOT_PREFIX/envs/plots/bin:$PATH"
+          cd sim_clean
+          snakemake -s ../workflow/Snakefile --cores 2 summary
+          head -3 results/report/candidates_summary.tsv
+          test -s results/report/targets.pdf
+          awk -F'\t' 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "host_top_energy") c = i }
+                      NR > 1 && $c != "" { n++ } END { exit !(c && n > 0) }' results/report/candidates_summary.tsv
       - name: Clean library, genome choice evil - every outcome must match the truth of that mode
         run: |
           export PYTHONPATH=$PWD/src
@@ -96,3 +106,5 @@ jobs:
             sim_*/truth
             sim_*/results/targets
             sim_*/results/precursors
+            sim_*/results/report/candidates_summary.tsv
+            sim_*/results/report/targets.pdf

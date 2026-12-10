@@ -177,7 +177,7 @@ Other settings, with their defaults:
 | `loci.cluster_gap` | 0 | peak loci overlapping or at most this far apart share a `cluster_id` (report only, the filters ignore it) |
 | `loci.transcript_gap` | 0 | > 0: chains of loci of one strand at most this far apart are added as `transcript` loci (long or fragmented small RNAs; report only) |
 | `loci.control_group` | null | `group` of the symbiont-free libraries: expression judged on the others, `enrichment` reported |
-| `loci.min_enrichment` | 0 | with `control_group`: minimum `enrichment` for `pass` (2 recommended) |
+| `loci.min_enrichment` | null | with `control_group`: minimum `enrichment` for `pass`; null = 2 when `control_group` is set, else 0 (off) |
 | `loci.multimap` | `fractional` | `fractional` or `unique` within one genome |
 | `loci.min_rpm` / `min_count` | 5 / 5 | per-sample thresholds (reads per million and raw reads) |
 | `loci.min_rpm_genome` | 0 (off) | also reads per million reads assigned to the locus' genome in that sample: the threshold then follows the load of a symbiont (with library RPM alone a symbiont holding 20% of the reads passes thousands of loci) |
@@ -400,7 +400,7 @@ elsewhere. Progress and an ETA are printed every 5%.
 | file (`results/targets/<set>/`) | content |
 |---|---|
 | `sites_scored.tsv` | every scored site: class, context, IntaRNA and RNAhybrid scores, q-values, `support`, `called_by`, `best_q` |
-| `targets_scored.tsv` | one row per candidate and transcript: best energies and q-values, `support`, `called_by`, `best_q` |
+| `targets_scored.tsv` | one row per candidate and transcript: best energies and q-values, `support`, `called_by`, `best_q`, and the ranks of the gene among the candidate's scored genes (`energy_rank`, `energy_percentile`, `site_rank`, `site_percentile`, `genes_ranked`) |
 | `fdr_curves.tsv` | real vs decoy sites per predictor, class and threshold |
 | `predictor_report.tsv` | per predictor and class: AUC of real vs decoy scores, medians, calls, a plain-language note (advice only) |
 | `prefilter_summary.tsv` | sites IntaRNA never scored because of the prefilter (a one-line note when it is off) |
@@ -484,6 +484,21 @@ on passing). Therefore: **do not use the prefilter when IntaRNA is the better-su
 whatever RNAhybrid says (8mers are the rarest and strongest, so this is cheap). The run logs how
 many sites IntaRNA never saw and writes `prefilter_summary.tsv` (per class, real and decoy:
 sites, RNAhybrid cutoff, passed, rescued by the class rule, never scored by IntaRNA).
+
+#### Ranking, not calling
+
+Use module B to **rank** the targets of each candidate, not to call them. On real positive
+controls the site-level q-values almost never reach the FDR on true targets (human miRNAs
+against 2,673 reporter-validated pairs: 2 supported sites in 1.7M), and the best energy ranks
+validated genes about as well as the number of seed sites does (AUC 0.79 by energy, 0.80 by
+site count; a miRNA transfection control gives about 0.67 for both). `targets_scored.tsv`
+therefore ranks the genes of each candidate twice: `energy_rank` by the best energy of the
+gene (IntaRNA E, else RNAhybrid MFE; 1 = strongest) and `site_rank` by the number of scored
+seed sites (1 = most sites; the baseline). Percentiles are rank / `genes_ranked` × 100, among
+the genes of the candidate with at least one scored site; low is good. Read the top of the
+ranking, take genes that rank high on both as the first list, and keep `support` and the
+q-values as a flag for the rare site that stands out from the decoys. In bacterial mode only
+`energy_rank` is given (one window per gene).
 
 #### Statistical notes and limits
 
@@ -678,6 +693,43 @@ Expect about 1.5 s per window on one core with 1000 shuffles.
 Two windows are tested per candidate, so roughly 10% of random sequences have a
 window with p ≤ 0.05: read the p-value together with the hairpin columns.
 
+## Per-candidate summary and module B plots
+
+After `targets` (and `precursors`, if configured), rule `summary` joins everything per
+candidate and draws the module B plots:
+
+```bash
+snakemake -s /path/to/SmithHunter2/workflow/Snakefile --cores 2 --sdm conda summary
+```
+
+`results/report/candidates_summary.tsv` has one row per candidate of `targets.candidates`.
+It holds the locus from module A (position, representative sequence, reads, samples passing,
+5' dominance, isolation, annotation, structural, enrichment). Then, for each target set `<set>`:
+
+| column | meaning |
+|---|---|
+| `<set>_genes_with_sites` | genes with at least one seed site (ago) or one scored window (bacterial) |
+| `<set>_genes_called` | genes with a call: q ≤ `fdr` in a counted predictor (rare; see "Ranking, not calling") |
+| `<set>_best_q` | the smallest q-value over the candidate's genes |
+| `<set>_top_energy` | genes ranked 1–10 by best energy (`energy_rank`), best first |
+| `<set>_top_sites` | genes ranked 1–10 by number of seed sites (ago sets) |
+| `<set>_top_both` | genes in both lists: the first list to read (ago sets) |
+
+The best precursor window is added when precursors were folded: `precursor_window`, `_mfe`, `_mfei`, `_pvalue`,
+`_single_hairpin` and `_arm`. Module B columns are empty for a candidate (or absent for a
+set) when that part was not run.
+
+`results/report/targets.pdf` shows, for each target set:
+- the real and decoy sites passing each energy threshold, per predictor and class
+  (from `fdr_curves.tsv`). Where the curves overlap, the energies do not separate real sites
+  from chance.
+- the energy rank against the site-count rank of every candidate–gene pair.
+- the genes with sites and with calls per candidate.
+
+With precursors folded, it adds the MFEI and p-value of each candidate's best window.
+`--sdm conda` builds the R environment (`workflow/envs/r.yaml`). Without it, R with
+ggplot2 and dplyr must be on the PATH.
+
 ## Benchmark on simulated data
 
 `smithhunter simulate` writes a complete experiment with known truth: synthetic
@@ -817,7 +869,7 @@ case: `symbiont_precise` 14 candidates and 1 WsnRNA locus, with `group` 37 and 2
 male-biased WsnRNA-744; `symbiont_sensitive` with `group` 108 and 2).
 
 With symbiont-free libraries (tetracycline-cured, uninfected line) in the same run, give them
-their own `group` and set `loci.control_group` to it and `loci.min_enrichment: 2`: expression is
+their own `group` and set `loci.control_group` to it (`loci.min_enrichment` then defaults to 2): expression is
 judged on the other libraries, and a locus must be at least twice as strong (RPM, +1 read per
 library) as in the controls. On the merged infected + control runs of eight studies, real
 symbiont loci had enrichment ≥ 10; the loci below 2 were the rRNA / tRNA false positives of the
