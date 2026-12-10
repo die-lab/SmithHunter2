@@ -44,6 +44,7 @@ from ..seqio import write_tsv
 from . import intarna, rnahybrid
 from . import predictors as pred
 from .fdr import qvalues
+from .ranking import add_ranks
 from .regions import Region
 from .sites import Site, context, scan, site_classes
 
@@ -721,6 +722,7 @@ def summarise_targets(site_rows, cfg: ScoreConfig):
             "best_intarna_q": best("intarna_q"), "best_rnahybrid_q": best("rnahybrid_q"),
             "sites_q_pass": sum(1 for r in rows if r["support"] > 0),
         })
+    add_ranks(out, "best_intarna_E" if "intarna" in cfg.predictors else "best_rnahybrid_mfe")
     out.sort(key=lambda r: (r["candidate"], -r["support"], r["best_q"] == "",
                             r["best_q"] if r["best_q"] != "" else 1.0))
     return out
@@ -738,7 +740,9 @@ SCORE_COLUMNS = ["candidate", "region_id", "transcript", "gene", "region", "site
 TARGET_SCORE_COLUMNS = ["candidate", "transcript", "gene", "scored_sites", "support",
                         "called_by", "best_q",
                         "best_site_class", "best_intarna_E", "best_intarna_q",
-                        "best_rnahybrid_mfe", "best_rnahybrid_q", "sites_q_pass"]
+                        "best_rnahybrid_mfe", "best_rnahybrid_q", "sites_q_pass",
+                        "energy_rank", "energy_percentile", "site_rank", "site_percentile",
+                        "genes_ranked"]
 CURVE_COLUMNS = ["predictor", "site_class", "threshold", "real_sites",
                  "decoy_sites_per_candidate", "fdr"]
 

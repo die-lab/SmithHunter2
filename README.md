@@ -400,7 +400,7 @@ elsewhere. Progress and an ETA are printed every 5%.
 | file (`results/targets/<set>/`) | content |
 |---|---|
 | `sites_scored.tsv` | every scored site: class, context, IntaRNA and RNAhybrid scores, q-values, `support`, `called_by`, `best_q` |
-| `targets_scored.tsv` | one row per candidate and transcript: best energies and q-values, `support`, `called_by`, `best_q` |
+| `targets_scored.tsv` | one row per candidate and transcript: best energies and q-values, `support`, `called_by`, `best_q`, and the ranks of the gene among the candidate's scored genes (`energy_rank`, `energy_percentile`, `site_rank`, `site_percentile`, `genes_ranked`) |
 | `fdr_curves.tsv` | real vs decoy sites per predictor, class and threshold |
 | `predictor_report.tsv` | per predictor and class: AUC of real vs decoy scores, medians, calls, a plain-language note (advice only) |
 | `prefilter_summary.tsv` | sites IntaRNA never scored because of the prefilter (a one-line note when it is off) |
@@ -484,6 +484,21 @@ on passing). Therefore: **do not use the prefilter when IntaRNA is the better-su
 whatever RNAhybrid says (8mers are the rarest and strongest, so this is cheap). The run logs how
 many sites IntaRNA never saw and writes `prefilter_summary.tsv` (per class, real and decoy:
 sites, RNAhybrid cutoff, passed, rescued by the class rule, never scored by IntaRNA).
+
+#### Ranking, not calling
+
+Use module B to **rank** the targets of each candidate, not to call them. On real positive
+controls the site-level q-values almost never reach the FDR on true targets (human miRNAs
+against 2,673 reporter-validated pairs: 2 supported sites in 1.7M), and the best energy ranks
+validated genes about as well as the number of seed sites does (AUC 0.79 by energy, 0.80 by
+site count; a miRNA transfection control gives about 0.67 for both). `targets_scored.tsv`
+therefore ranks the genes of each candidate twice: `energy_rank` by the best energy of the
+gene (IntaRNA E, else RNAhybrid MFE; 1 = strongest) and `site_rank` by the number of scored
+seed sites (1 = most sites; the baseline). Percentiles are rank / `genes_ranked` × 100, among
+the genes of the candidate with at least one scored site; low is good. Read the top of the
+ranking, take genes that rank high on both as the first list, and keep `support` and the
+q-values as a flag for the rare site that stands out from the decoys. In bacterial mode only
+`energy_rank` is given (one window per gene).
 
 #### Statistical notes and limits
 

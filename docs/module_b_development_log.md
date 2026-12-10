@@ -90,6 +90,13 @@ validate-targets: rank / percentile / AUC of validated pairs among all genes
    against the same decoys, so that UTR length and site number are in the null. To be evaluated
    offline on the checkpointed scores of the keep_seed run before any code is written; if it does
    not beat the site-count baseline within a length decile it is not worth keeping.
+6. **Decision (2026-12-10): ranking, not calling.** The miRNA transfection control (with
+   negatives) agrees: seed-site count and energy rank repressed genes equally (AUC about 0.67
+   for both). The maintainer chose not to build a new statistic now: `targets_scored.tsv`
+   gains `energy_rank` / `site_rank` and their percentiles per candidate (`targets/ranking.py`),
+   the README says ranking is the supported use. If a statistic is revisited, it must be paired:
+   the same target against shuffled versions of the same sRNA that keep the seed (`keep_seed`),
+   never decoys pairing to other targets.
 
 ## 4. Corrections made along the way (so they are not repeated)
 
