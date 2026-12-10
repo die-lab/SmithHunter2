@@ -177,7 +177,7 @@ Other settings, with their defaults:
 | `loci.cluster_gap` | 0 | peak loci overlapping or at most this far apart share a `cluster_id` (report only, the filters ignore it) |
 | `loci.transcript_gap` | 0 | > 0: chains of loci of one strand at most this far apart are added as `transcript` loci (long or fragmented small RNAs; report only) |
 | `loci.control_group` | null | `group` of the symbiont-free libraries: expression judged on the others, `enrichment` reported |
-| `loci.min_enrichment` | 0 | with `control_group`: minimum `enrichment` for `pass` (2 recommended) |
+| `loci.min_enrichment` | null | with `control_group`: minimum `enrichment` for `pass`; null = 2 when `control_group` is set, else 0 (off) |
 | `loci.multimap` | `fractional` | `fractional` or `unique` within one genome |
 | `loci.min_rpm` / `min_count` | 5 / 5 | per-sample thresholds (reads per million and raw reads) |
 | `loci.min_rpm_genome` | 0 (off) | also reads per million reads assigned to the locus' genome in that sample: the threshold then follows the load of a symbiont (with library RPM alone a symbiont holding 20% of the reads passes thousands of loci) |
@@ -832,7 +832,7 @@ case: `symbiont_precise` 14 candidates and 1 WsnRNA locus, with `group` 37 and 2
 male-biased WsnRNA-744; `symbiont_sensitive` with `group` 108 and 2).
 
 With symbiont-free libraries (tetracycline-cured, uninfected line) in the same run, give them
-their own `group` and set `loci.control_group` to it and `loci.min_enrichment: 2`: expression is
+their own `group` and set `loci.control_group` to it (`loci.min_enrichment` then defaults to 2): expression is
 judged on the other libraries, and a locus must be at least twice as strong (RPM, +1 read per
 library) as in the controls. On the merged infected + control runs of eight studies, real
 symbiont loci had enrichment ≥ 10; the loci below 2 were the rRNA / tRNA false positives of the

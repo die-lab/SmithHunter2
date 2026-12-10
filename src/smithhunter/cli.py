@@ -14,6 +14,7 @@ from .collapse import collapse, write_outputs
 from .loci import READ_COLUMNS, discover, locus_columns, write_fasta
 from .reference import build_reference, parse_genomes, write_tables
 from .seqio import open_text, read_fasta_names, read_tsv, write_tsv
+from .settings import DEFAULT_MIN_ENRICHMENT
 
 
 def cmd_collapse(args):
@@ -100,7 +101,9 @@ def cmd_discover(args):
         min_rpm_genome=args.min_rpm_genome, min_exact_fraction=args.min_exact_fraction,
         groups=read_groups(args.samples_table), min_samples_scope=args.min_samples_scope,
         cluster_gap=args.cluster_gap, transcript_gap=args.transcript_gap,
-        control_group=args.control_group, min_enrichment=args.min_enrichment)
+        control_group=args.control_group,
+        min_enrichment=(args.min_enrichment if args.min_enrichment is not None
+                        else DEFAULT_MIN_ENRICHMENT if args.control_group else 0.0))
     write_tsv(args.loci, rows, locus_columns(samples))
     write_tsv(args.reads, reads, READ_COLUMNS)
     write_fasta(args.fasta, rows)
@@ -426,9 +429,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--control-group", default=None,
                    help="group of --samples-table holding the control (symbiont-free) samples: "
                         "expression is judged on the other samples, and enrichment is reported")
-    s.add_argument("--min-enrichment", type=float, default=0,
+    s.add_argument("--min-enrichment", type=float, default=None,
                    help="with --control-group: mean RPM of the others / mean RPM of the controls "
-                        "(+1 read per library) at least this (0: report only)")
+                        "(+1 read per library) at least this (0: report only; default 2 with "
+                        "--control-group, else 0)")
     s.add_argument("--n-thre", type=float, default=0.5)
     s.add_argument("--penalty", type=float, default=0.1)
     s.add_argument("--min-five", type=float, default=0.5, help="five-filter score: score > this")

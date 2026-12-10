@@ -21,7 +21,7 @@ DISCOVER_SETTINGS = [
     ("--cluster-gap", "loci", "cluster_gap", 0),
     ("--transcript-gap", "loci", "transcript_gap", 0),
     ("--control-group", "loci", "control_group", None),
-    ("--min-enrichment", "loci", "min_enrichment", 0),
+    ("--min-enrichment", "loci", "min_enrichment", None),  # null: see effective()
     ("--exclude-structural", "loci", "exclude_structural", "none"),
     ("--min-exact-fraction", "loci", "min_exact_fraction", 0),
     ("--n-thre", "ends", "n_thre", 0.5),
@@ -37,6 +37,7 @@ DISCOVER_SETTINGS = [
 SPECIAL = {("loci", "peaks"), ("loci", "min_samples_scope")}
 KNOWN = {(section, key) for _, section, key, _ in DISCOVER_SETTINGS} | SPECIAL
 SCOPES = ("all", "group")
+DEFAULT_MIN_ENRICHMENT = 2
 
 
 def value(config: dict, section: str, key: str, default=None):
@@ -46,6 +47,11 @@ def value(config: dict, section: str, key: str, default=None):
 def effective(config: dict) -> dict[str, object]:
     """section.key -> value used by discover (defaults filled in)."""
     out = {f"{s}.{k}": value(config, s, k, d) for _, s, k, d in DISCOVER_SETTINGS}
+    if out["loci.min_enrichment"] is None:
+        # a declared control group filters by default: loci at least DEFAULT_MIN_ENRICHMENT
+        # times stronger in the other samples (module A benchmarks: the loci below 2 were all
+        # rRNA / tRNA signal of the controls; no known small RNA was lost)
+        out["loci.min_enrichment"] = DEFAULT_MIN_ENRICHMENT if out["loci.control_group"] else 0
     out["loci.peaks"] = bool(value(config, "loci", "peaks", True))
     out["loci.min_samples_scope"] = value(config, "loci", "min_samples_scope", "all")
     return out

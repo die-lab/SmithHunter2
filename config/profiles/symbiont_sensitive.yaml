@@ -10,8 +10,8 @@
 # transcript_gap 10 adds report-only `transcript` loci (section 9): long or fragmented small RNAs
 # with no dominant 5' end (Mtb mcr7 and F6, Chlamydia ihtA and ctrR5, WsnRNA-46 in Aag2 cells,
 # WsnRNA-744 in the mite) show up as expressed transcript loci; never candidates.
-# With symbiont-free samples in the same run, add loci.control_group (their `group`) and
-# loci.min_enrichment: 2.
+# With symbiont-free samples in the same run, add loci.control_group (their `group`);
+# loci.min_enrichment then defaults to 2.
 loci:
   exclude_structural: any
   min_exact_fraction: 0.5
