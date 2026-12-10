@@ -693,6 +693,43 @@ Expect about 1.5 s per window on one core with 1000 shuffles.
 Two windows are tested per candidate, so roughly 10% of random sequences have a
 window with p ≤ 0.05: read the p-value together with the hairpin columns.
 
+## Per-candidate summary and module B plots
+
+After `targets` (and `precursors`, if configured), rule `summary` joins everything per
+candidate and draws the module B plots:
+
+```bash
+snakemake -s /path/to/SmithHunter2/workflow/Snakefile --cores 2 --sdm conda summary
+```
+
+`results/report/candidates_summary.tsv` has one row per candidate of `targets.candidates`.
+It holds the locus from module A (position, representative sequence, reads, samples passing,
+5' dominance, isolation, annotation, structural, enrichment). Then, for each target set `<set>`:
+
+| column | meaning |
+|---|---|
+| `<set>_genes_with_sites` | genes with at least one seed site (ago) or one scored window (bacterial) |
+| `<set>_genes_called` | genes with a call: q ≤ `fdr` in a counted predictor (rare; see "Ranking, not calling") |
+| `<set>_best_q` | the smallest q-value over the candidate's genes |
+| `<set>_top_energy` | genes ranked 1–10 by best energy (`energy_rank`), best first |
+| `<set>_top_sites` | genes ranked 1–10 by number of seed sites (ago sets) |
+| `<set>_top_both` | genes in both lists: the first list to read (ago sets) |
+
+The best precursor window is added when precursors were folded: `precursor_window`, `_mfe`, `_mfei`, `_pvalue`,
+`_single_hairpin` and `_arm`. Module B columns are empty for a candidate (or absent for a
+set) when that part was not run.
+
+`results/report/targets.pdf` shows, for each target set:
+- the real and decoy sites passing each energy threshold, per predictor and class
+  (from `fdr_curves.tsv`). Where the curves overlap, the energies do not separate real sites
+  from chance.
+- the energy rank against the site-count rank of every candidate–gene pair.
+- the genes with sites and with calls per candidate.
+
+With precursors folded, it adds the MFEI and p-value of each candidate's best window.
+`--sdm conda` builds the R environment (`workflow/envs/r.yaml`). Without it, R with
+ggplot2 and dplyr must be on the PATH.
+
 ## Benchmark on simulated data
 
 `smithhunter simulate` writes a complete experiment with known truth: synthetic

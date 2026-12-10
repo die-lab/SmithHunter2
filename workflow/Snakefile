@@ -1,6 +1,7 @@
 """SmithHunter2: small RNA discovery across user-selected genomes (module A, rule `all`),
 target prediction (module B, rule `targets`), precursor folding (module B, rule
-`precursors`) and plots + MultiQC (rule `report`)."""
+`precursors`), plots + MultiQC (rule `report`) and the per-candidate summary of modules A
+and B with module B plots (rule `summary`)."""
 
 configfile: "config/config.yaml"
 
@@ -12,6 +13,7 @@ include: "rules/discovery.smk"
 include: "rules/targets.smk"
 include: "rules/precursors.smk"
 include: "rules/report.smk"
+include: "rules/summary.smk"
 
 
 rule all:

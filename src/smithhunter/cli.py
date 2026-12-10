@@ -324,6 +324,15 @@ def cmd_precursors(args):
           f"in one arm for {sum(1 for r in best if r['single_hairpin'] and r['in_arm'])}")
 
 
+def cmd_summary(args):
+    from .summary import run
+    try:
+        n = run(args.loci, args.candidates, args.target_set, args.precursors, args.out, args.top)
+    except ValueError as err:
+        sys.exit(f"summary: {err}")
+    print(f"{n} candidates summarised in {args.out}")
+
+
 def cmd_validate_targets(args):
     from collections import defaultdict as dd
     from .targets.regions import read_regions
@@ -659,6 +668,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--mqc-funnel", default="", help="MultiQC custom content table")
     s.add_argument("--mqc-origin", default="", help="MultiQC custom content bar graph")
     s.set_defaults(func=cmd_funnel)
+
+    s = sub.add_parser("summary", help="one row per candidate: module A locus, module B "
+                                       "target ranks and calls, precursor")
+    s.add_argument("--loci", required=True, help="discovery/loci.tsv")
+    s.add_argument("--candidates", required=True, help="candidates FASTA (its ids are the rows)")
+    s.add_argument("--target-set", action="append", default=[], metavar="NAME=DIR",
+                   help="results/targets/NAME (repeat for each set)")
+    s.add_argument("--precursors", default="", help="precursors/precursors.tsv (optional)")
+    s.add_argument("--top", type=int, default=10, help="genes listed per ranking")
+    s.add_argument("--out", required=True)
+    s.set_defaults(func=cmd_summary)
 
     s = sub.add_parser("coverage", help="depth and 5' ends per position of focus genomes")
     s.add_argument("--alignments", required=True)

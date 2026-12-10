@@ -242,7 +242,10 @@ They were merged with these choices:
    batches for real UTRomes. miRanda optional.
 3. Module A defaults (to discuss): transcript loci and control-group enrichment
    (`docs/module_a_benchmarks.md` sections 8-9); v0 comparison only with the maintainer's permission.
-4. Plots of module B in the report and a per-candidate summary joining modules A and B.
+4. (done 2026-12-10) Rule `summary`: `candidates_summary.tsv` (module A + B per candidate) and
+   `targets.pdf`; target ranks (`targets/ranking.py`); `min_enrichment` 2 by default with a
+   control group. Decided: ranking, not calling; no new statistic for now (if revisited: paired,
+   same target vs `keep_seed` decoys of the same sRNA).
 5. Optional tools later (MINTmap, Kraken2 on unmapped reads, ShortStack cross-check, AGO-CLIP).
 
 ## Commands
@@ -257,5 +260,6 @@ PYTHONPATH=src python -m smithhunter simulate --outdir /tmp/sim   # --mode evil,
 cd /tmp/sim && snakemake -s <repo>/workflow/Snakefile --cores 2 && \
   snakemake -s <repo>/workflow/Snakefile --cores 2 targets precursors && \
   PYTHONPATH=<repo>/src python -m smithhunter evaluate
+snakemake -s <repo>/workflow/Snakefile --cores 2 --sdm conda summary   # A+B table + module B plots
 # note: `--quiet rules` must come after the targets (`-q` swallows the next words)
 ```
