@@ -12,7 +12,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install pytest
+      - run: pip install pytest pyyaml   # pyyaml: tests reading benchmark settings (the core stays stdlib)
       - run: pytest -v
 
   workflow:

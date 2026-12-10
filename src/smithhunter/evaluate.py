@@ -129,7 +129,9 @@ def evaluate(truth_dir: str, results_dir: str, settings: dict | None = None):
     column = expected_column(settings or run_settings(results_dir))
     for f in features:  # truth written before the modes existed has only `expected`
         f["expected"] = f.get(column) or f["expected"]
-    loci = read_tsv(f"{results_dir}/discovery/loci.tsv")
+    # transcript loci (loci.transcript_gap) overlap the other loci: report only, not scored
+    loci = [l for l in read_tsv(f"{results_dir}/discovery/loci.tsv")
+            if l.get("locus_type") != "transcript"]
     contigs = {(c["genome"], c["contig"]): (int(c["length"]), c["circular"] == "1")
                for c in read_tsv(f"{results_dir}/reference/contigs.tsv")}
     focus = {g["name"] for g in read_tsv(f"{results_dir}/reference/genomes.tsv")
@@ -448,7 +450,7 @@ def matching_site(sites: list[dict], cid, planted: dict, order: dict) -> dict | 
 
 def evaluate_targets(truth_dir: str, results_dir: str, rows: list[dict]):
     """Planted target sites (truth/targets.tsv) found in module B's sites.tsv, and, when
-    the sites were scored (scored_sites.tsv), their support and the share of calls
+    the sites were scored (sites_scored.tsv), their support and the share of calls
     (support >= 1) that are not planted sites."""
     planted_path = Path(truth_dir) / "targets.tsv"
     site_files = sorted(Path(results_dir).glob("targets/*/sites.tsv"))
@@ -457,7 +459,7 @@ def evaluate_targets(truth_dir: str, results_dir: str, rows: list[dict]):
     from .targets.sites import CANONICAL
     candidate_of = candidate_ids(results_dir, rows)
     sites = [s for path in site_files for s in read_tsv(str(path))]
-    scored_files = sorted(Path(results_dir).glob("targets/*/scored_sites.tsv"))
+    scored_files = sorted(Path(results_dir).glob("targets/*/sites_scored.tsv"))
     scored = [s for path in scored_files for s in read_tsv(str(path))]
     order = {c: i for i, c in enumerate(CANONICAL)}
     out = []

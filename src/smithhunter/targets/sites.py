@@ -57,8 +57,7 @@ def scan(guide: str, target: str, seed: tuple[int, int] = (2, 8),
         name = f"seed{a}-{b}"
         if len(pattern) != b - a + 1:
             return []
-        # t1: the target base opposite guide position 1
-        return [Site(i, i + len(pattern), i + len(pattern) + a - 2, name)
+        return [Site(i, i + len(pattern), i + b - 1, name)  # t1: opposite guide position 1
                 for i in occurrences(target, pattern)]
     if len(guide) < 8:
         return []

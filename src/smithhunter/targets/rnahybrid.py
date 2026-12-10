@@ -1,138 +1,245 @@
-"""RNAhybrid on one seed site, and RNAcalibrate: command builders and parsers.
+"""RNAhybrid wrapper for module B: score seed sites, calibrate p-values.
 
-RNAhybrid scores a window around the site: from (guide length + flank) nt upstream of
-the seed match, where the 3' part of the guide can pair, to ``flank`` nt downstream.
-The helix constraint ``-f`` is the paired stretch of the site class, so the seed used
-by the scan is the seed RNAhybrid must form (v0 did not pass it). RNAhybrid cannot be
-told where on the target the helix goes; ``rnahybrid_on_site`` says whether the duplex
-it returned pairs the seed with the site of the scan (it does unless the window holds a
-second, better seed match).
+The window is the site with ``flank`` bases each side (the guide pairs upstream of the
+seed on the target). The helix constraint ``-f`` is the seed range of the site class,
+counted from the 5' end of the guide, so the best duplex must contain the seed helix.
+p-values use the extreme value parameters from ``RNAcalibrate`` run on the actual target
+regions (``-d xi,theta``) instead of the fly/worm/human presets; without calibration the
+``3utr_human`` preset is used and the p-value is only indicative.
 
-p-values need the parameters of an extreme value distribution. They are estimated per
-guide by RNAcalibrate on windows sampled from the target regions themselves (``-d
-xi,theta``), not taken from the fly / worm / human presets. The calibration runs without
-the helix constraint: with it most random windows only form a forced, near-zero duplex
-and the fit fails for about a quarter of the small RNAs. The p-value is therefore the
-chance that a random window of the target regions pairs with the guide, anywhere and
-with any structure, as well as the seed-anchored duplex does (conservative).
+Two entry points give the same numbers: ``score_site`` (one process per site, the reference)
+and ``score_sites`` (many windows of one small RNA in one process, the production path).
 """
 
 from __future__ import annotations
 
 import math
-import random
+import os
+import subprocess  # noqa: F401  (tests patch rnahybrid.subprocess.run)
+import tempfile
 
 from . import intarna
-from .intarna import seed_pairing
+from .intarna import rna, seed_range
 from .sites import Site
 
-FLANK = 15
+PRESET = "3utr_human"
 
 
-def window(target: str, site: Site, guide_length: int, seed: tuple[int, int] = (2, 8),
-           flank: int = FLANK) -> tuple[str, int]:
-    """Window of the target around the site (the one IntaRNA gets) and its offset."""
-    lo, hi = intarna.window(target, site, guide_length, seed, flank)
+def build_command(query: str, target: str, seed: tuple[int, int], xi_theta=None,
+                  binary: str = "RNAhybrid") -> list[str]:
+    cmd = [binary, "-c", "-b", "1", "-f", f"{seed[0]},{seed[1]}",
+           "-m", str(max(len(target), 30) + 1), "-n", str(max(len(query), 30) + 1)]
+    cmd += ["-d", f"{xi_theta[0]},{xi_theta[1]}"] if xi_theta else ["-s", PRESET]
+    return cmd + [rna(target), rna(query)]
+
+
+def parse_compact(text: str) -> dict | None:
+    """Best duplex of RNAhybrid's compact output (``-c``):
+    ``target:length:query:length:mfe:p-value:position:alignment...`` (colon separated;
+    ``position`` is the 1-based start in the target)."""
+    for line in text.splitlines():
+        parts = line.strip().split(":")
+        if len(parts) >= 7:
+            try:
+                mfe = float(parts[4])
+                if mfe >= 0:  # no duplex satisfies the helix constraint (mfe 0.0, p 1.0)
+                    return None
+                out = {"rnahybrid_mfe": mfe, "rnahybrid_p": float(parts[5]),
+                       "rnahybrid_pos": int(parts[6])}
+                if len(parts) >= 9:  # target bases in the alignment: unpaired + paired rows
+                    out["rnahybrid_span"] = sum(len(r.replace(" ", "")) for r in parts[7:9])
+                return out
+            except ValueError:
+                continue
+    return None
+
+
+def window(target: str, site: Site, guide_len: int, flank: int = 15):
+    """(sequence, lo): site window; the guide 3' end pairs upstream of the seed."""
+    lo = max(0, site.t1 - (guide_len - 1) - flank)
+    hi = min(len(target), site.t1 + 1 + flank)
     return target[lo:hi], lo
 
 
-def command(guide: str, win: str, site: Site, seed: tuple[int, int] = (2, 8),
-            params: tuple[float, float] | None = None,
-            binary: str = "RNAhybrid") -> list[str]:
-    """RNAhybrid command for one window (compact output, best hit only).
-
-    Without calibrated ``params`` a preset is passed only because RNAhybrid requires one;
-    the p-value is then discarded by the caller.
-    """
-    g_from, g_to, _, _ = seed_pairing(site, seed)
-    cmd = [binary, "-c", "-b", "1", "-f", f"{g_from},{g_to}",
-           "-m", str(max(len(win), 1)), "-n", str(max(len(guide), 1))]
-    cmd += ["-d", f"{params[0]},{params[1]}"] if params else ["-s", "3utr_human"]
-    return cmd + [win, guide]
-
-
-def duplex_pairs(lines: list[str], position: int, query_length: int) -> list[tuple[int, int]]:
-    """(target position in the window, 1-based; guide position, 1-based) of each base
-    pair, from the four alignment lines of the compact output: target unpaired, target
-    paired, query paired, query unpaired. The target runs 5'->3', the query 3'->5'.
-    ``position`` is the window position of the first target base shown."""
-    width = max(len(x) for x in lines)
-    t_un, t_pair, q_pair, q_un = (x.ljust(width) for x in lines)
-    pairs = []
-    t, q = position - 1, query_length + 1
-    for c in range(width):
-        has_t = t_un[c] != " " or t_pair[c] != " "
-        has_q = q_un[c] != " " or q_pair[c] != " "
-        t += has_t
-        q -= has_q
-        if t_pair[c] != " " and q_pair[c] != " ":
-            pairs.append((t, q))
-    return pairs
+def _place(result: dict | None, lo: int, site: Site, require_site: bool) -> dict | None:
+    """Region coordinates and the at-site test for a parsed duplex of the window that starts
+    at ``lo`` (shared by the per-site and the batch path, so both give the same numbers)."""
+    if result:
+        result["rnahybrid_pos"] += lo  # region coordinates (1-based)
+        # the duplex must cover the seed of this site, not another seed match in the window
+        # (a seed-only site leaves the 3' half of the guide unpaired, so the start alone says
+        # nothing). Seed on the target, 1-based inclusive: [t1 - b + 2, t1 - a + 2].
+        a, b = seed_range(site.site_class)
+        start = result["rnahybrid_pos"]
+        end = start + result.get("rnahybrid_span", 0) - 1
+        result["rnahybrid_at_site"] = int(start <= site.t1 - b + 3 and end >= site.t1 - a + 1)
+        if require_site and not result["rnahybrid_at_site"]:
+            return None
+    return result
 
 
-def parse_compact(text: str, site: Site, offset: int, seed: tuple[int, int] = (2, 8),
-                  with_pvalue: bool = True) -> dict:
-    """Scores from one line of ``RNAhybrid -c``; {} when there is no hit.
-
-    Fields: target, target length, query, query length, mfe, p-value, position and the
-    four alignment lines, separated by ':'.
-    """
-    line = next((ln for ln in text.splitlines() if ln.count(":") >= 10), "")
-    if not line:
-        return {}
-    f = line.split(":")
-    mfe, pvalue, position = float(f[4]), float(f[5]), int(f[6])
-    pairs = duplex_pairs(f[7:11], position, int(f[3]))
-    g_from, _, _, t_to = seed_pairing(site, seed)
-    partner = {q: t for t, q in pairs}.get(g_from)
-    t_span = [t for t, _ in pairs]
-    return {
-        "rnahybrid_mfe": mfe,
-        "rnahybrid_p": pvalue if with_pvalue and not math.isnan(pvalue) else "",
-        "rnahybrid_target": f"{min(t_span) + offset}-{max(t_span) + offset}" if pairs else "",
-        "rnahybrid_pairs": len(pairs),
-        "rnahybrid_on_site": int(partner is not None and partner + offset == t_to + 1),
-        "rnahybrid_duplex": "|".join(f[7:11]),
-    }
+def score_site(guide: str, target: str, site: Site, xi_theta=None, flank: int = 15,
+               binary: str = "RNAhybrid", require_site: bool = True,
+               timeout: float | None = 300) -> dict | None:
+    """With ``require_site`` a duplex that does not cover the seed of this site (the best
+    helix of the window lies on another seed match) counts as no score, for real and decoy
+    sites alike."""
+    seq, lo = window(target, site, len(guide), flank)
+    cmd = build_command(guide, seq, seed_range(site.site_class), xi_theta, binary)
+    proc = intarna.run_tool(cmd, timeout)
+    if proc.returncode != 0:
+        raise RuntimeError(f"RNAhybrid failed ({proc.returncode}): {proc.stderr.strip()[:300]}")
+    return _place(parse_compact(proc.stdout), lo, site, require_site)
 
 
-def calibration_windows(sequences: list[str], length: int, n: int, random_seed: int = 1
-                        ) -> list[str]:
-    """``n`` windows of ``length`` nt drawn from the target sequences, each sequence
-    weighted by its length (shorter sequences are used whole)."""
-    usable = [s for s in sequences if len(s) >= 20]
-    if not usable:
-        return []
-    rng = random.Random(random_seed)
-    picks = rng.choices(usable, weights=[len(s) for s in usable], k=n)
-    out = []
-    for s in picks:
-        if len(s) <= length:
-            out.append(s)
-        else:
-            p = rng.randrange(len(s) - length + 1)
-            out.append(s[p:p + length])
-    return out
+# ---- batch path: many windows of one small RNA in ONE RNAhybrid process -------------------
+# A call costs ~10 ms of process start-up for ~1 ms of work, so the windows of a chunk of
+# sites go into one multi-FASTA (-t) and the per-target lines of the compact output are
+# read back. All windows of a call share the small RNA, the helix constraint (the seed range
+# of the site class) and xi/theta; -m only has to be at least the longest window.
+
+def build_batch_command(query: str, seed: tuple[int, int], max_target: int, targets_path: str,
+                        xi_theta=None, binary: str = "RNAhybrid") -> list[str]:
+    cmd = [binary, "-c", "-b", "1", "-f", f"{seed[0]},{seed[1]}",
+           "-m", str(max(max_target, 30) + 1), "-n", str(max(len(query), 30) + 1)]
+    cmd += ["-d", f"{xi_theta[0]},{xi_theta[1]}"] if xi_theta else ["-s", PRESET]
+    return cmd + ["-t", targets_path, rna(query)]
 
 
-def calibrate_command(target_fasta: str, query_fasta: str, max_target: int, max_query: int,
-                      binary: str = "RNAcalibrate") -> list[str]:
-    return [binary, "-m", str(max_target), "-n", str(max_query),
-            "-t", target_fasta, "-q", query_fasta]
+def _no_duplex(line: str) -> bool:
+    """A well-formed result line (>= 7 fields, numeric energy >= 0): the helix constraint
+    cannot be satisfied in that target."""
+    parts = line.strip().split(":")
+    if len(parts) < 7:
+        return False
+    try:
+        return float(parts[4]) >= 0
+    except ValueError:
+        return False
 
 
-def parse_calibrate(text: str) -> dict[str, tuple[float, float]]:
-    """{query: (xi, theta)} from RNAcalibrate (query, data points, xi, theta). Queries
-    whose fit failed (nan, or too few data points) are left out."""
-    out = {}
+def parse_compact_batch(text: str) -> dict[str, dict | None]:
+    """Per target of a multi-FASTA call: the parsed best duplex, or None when the line says
+    that no duplex satisfies the helix constraint (mfe >= 0). A target without a usable
+    line is absent from the result: the caller must not read that as 'no duplex'. Lines are
+    read with the rules of ``parse_compact``; the first usable line of a target wins."""
+    out: dict[str, dict | None] = {}
     for line in text.splitlines():
-        f = line.split()
-        if len(f) != 4:
+        name = line.split(":", 1)[0]
+        if name in out:
             continue
-        try:
-            xi, theta = float(f[2]), float(f[3])
-        except ValueError:
-            continue
-        if math.isfinite(xi) and math.isfinite(theta) and theta > 0:
-            out[f[0]] = (xi, theta)
+        parsed = parse_compact(line)
+        if parsed is not None or _no_duplex(line):
+            out[name] = parsed
     return out
+
+
+def _batch_call(guide, windows, seed, xi_theta, binary, timeout, tmpdir):
+    """windows: list of sequences. Returns {index: parsed duplex or None} for the targets
+    the tool reported; raises RuntimeError when the call fails."""
+    fd, path = tempfile.mkstemp(suffix=".fa", prefix="rnahybrid_batch_", dir=tmpdir)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write("".join(f">w{i}\n{rna(w)}\n" for i, w in enumerate(windows)))
+        cmd = build_batch_command(guide, seed, max(map(len, windows)), path, xi_theta, binary)
+        proc = intarna.run_tool(cmd, timeout)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if proc.returncode != 0:
+        raise RuntimeError(f"RNAhybrid failed ({proc.returncode}): {proc.stderr.strip()[:300]}")
+    parsed = parse_compact_batch(proc.stdout)
+    return {int(k[1:]): v for k, v in parsed.items() if k[:1] == "w" and k[1:].isdigit()}
+
+
+def score_sites(guide: str, items, xi_theta=None, flank: int = 15, binary: str = "RNAhybrid",
+                require_site: bool = True, timeout: float | None = 300,
+                tmpdir: str | None = None, min_split: int = 8) -> list:
+    """Batch version of ``score_site``: ``items`` is a list of (target, Site) with the same
+    seed range. Returns a list aligned with ``items``; each element is the result dict, None
+    (no score) or, for a site that could not be scored, an Exception instance (the caller
+    decides what an error means). Same numbers as ``score_site`` for every site.
+
+    A chunk whose call fails (non-zero exit, timeout) is halved and retried, down to
+    ``min_split`` sites, which are then scored one by one: a bad window costs its own site,
+    not the chunk. A target missing from a successful output is re-scored alone rather than
+    read as 'no duplex'. ``tmpdir`` receives the temporary FASTA (the work directory)."""
+    if not items:
+        return []
+    seeds = {seed_range(site.site_class) for _, site in items}
+    if len(seeds) != 1:
+        raise ValueError("score_sites: all sites of a call must share the seed range")
+    seed = seeds.pop()
+    wins = [window(target, site, len(guide), flank) for target, site in items]
+    out: list = [None] * len(items)
+
+    def one(i):
+        target, site = items[i]
+        try:
+            out[i] = score_site(guide, target, site, xi_theta, flank, binary, require_site,
+                                timeout)
+        except Exception as exc:  # noqa: BLE001  (reported per site)
+            out[i] = exc
+
+    def run(idx):
+        try:
+            got = _batch_call(guide, [wins[i][0] for i in idx], seed, xi_theta, binary,
+                              timeout, tmpdir)
+        except Exception:  # noqa: BLE001  (RuntimeError, OSError: halve, then single calls)
+            if len(idx) <= max(1, min_split):
+                for i in idx:
+                    one(i)
+            else:
+                half = len(idx) // 2
+                run(idx[:half])
+                run(idx[half:])
+            return
+        for j, i in enumerate(idx):
+            if j in got:
+                out[i] = _place(got[j], wins[i][1], items[i][1], require_site)
+            else:
+                one(i)
+
+    run(list(range(len(items))))
+    return out
+
+
+def parse_calibration(text: str) -> tuple[float, float] | None:
+    """(xi, theta) from RNAcalibrate: ``query  <n>  xi  theta`` per query."""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            try:
+                xi, theta = float(parts[-2]), float(parts[-1])
+            except ValueError:
+                continue
+            # tiny samples can fit nonsense (inf, negative theta): refuse and use the preset
+            if math.isfinite(xi) and math.isfinite(theta) and xi > 0 and theta > 0:
+                return xi, theta
+            return None
+    return None
+
+
+def calibrate(guide: str, targets_fasta: str, seed: tuple[int, int], mean_len: int,
+              sd_len: int, samples: int = 2000, binary: str = "RNAcalibrate"):
+    """Extreme value parameters of ``guide`` against dinucleotide-shuffled copies of the
+    target regions in ``targets_fasta`` (RNA alphabet, FASTA)."""
+    import os
+    import tempfile
+    # query as a FASTA file next to the targets (never in a system temp directory)
+    with tempfile.NamedTemporaryFile("w", suffix=".fa", dir=os.path.dirname(targets_fasta),
+                                     delete=False) as fh:
+        fh.write(f">q\n{rna(guide)}\n")
+        qpath = fh.name
+    try:
+        cmd = [binary, "-k", str(samples), "-l", f"{mean_len},{sd_len}",
+               "-f", f"{seed[0]},{seed[1]}", "-m", str(mean_len + 6 * sd_len + 100),
+               "-n", str(max(len(guide), 30) + 1), "-t", targets_fasta, "-s", "-q", qpath]
+        proc = intarna.run_tool(cmd, 3600)
+    finally:
+        os.unlink(qpath)
+    if proc.returncode != 0:
+        raise RuntimeError(f"RNAcalibrate failed ({proc.returncode}): {proc.stderr.strip()[:300]}")
+    return parse_calibration(proc.stdout)

@@ -28,10 +28,16 @@ clustering of SmithHunter v0, which could join reads from different positions.
 from __future__ import annotations
 
 import math
+import sys
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from .annotate import Annotation, describe
+from .annotate import Annotation, describe, structural
+
+# loci.exclude_structural: which loci overlapping a structural RNA (tRNA, rRNA, tmRNA, RNase P,
+# SRP, 6S, snoRNA, ...) are kept out of the candidates. "none" keeps all (tRNA fragments can be
+# real small RNAs); "sense" drops fragments of the RNA itself; "any" drops both strands.
+STRUCTURAL_FILTERS = ("none", "sense", "any")
 from .ends import FIVE_FILTERS, end_score, jitter_fraction
 from .seqio import open_text, read_tsv
 
@@ -44,6 +50,7 @@ class Member:
     weight: float
     count: float = 0.0  # weight x reads in all samples
     counts: tuple = ()  # weight x reads per sample
+    mismatches: int = 0  # of this alignment
 
 
 @dataclass
@@ -76,8 +83,7 @@ def build_loci(genome, contig, strand, members, gap, length, circular) -> list[L
     loci = [Locus(genome, contig, strand, s, e, ms) for s, e, ms in blocks]
     if circular and len(loci) > 1 and loci[-1].end + gap - length >= loci[0].start:
         first, last = loci.pop(0), loci[-1]
-        shifted = [Member(m.read_id, m.start + length, m.end + length, m.weight, m.count, m.counts)
-                   for m in first.members]
+        shifted = [replace(m, start=m.start + length, end=m.end + length) for m in first.members]
         last.members.extend(shifted)
         last.end = max(last.end, first.end + length)
     for locus in loci:
@@ -173,13 +179,71 @@ def split_peaks(block: Locus, window: int = 2, pvalue: float = 0.001, flank: int
 def fold_origin(locus: Locus, length: int, circular: bool) -> Locus:
     """Bring a locus that lies past the end of a circular contig back to the origin."""
     if circular and locus.start >= length:
-        locus.members = [Member(m.read_id, m.start - length, m.end - length, m.weight, m.count,
-                                m.counts)
+        locus.members = [replace(m, start=m.start - length, end=m.end - length)
                          for m in locus.members]
         locus.start -= length
         locus.end -= length
     locus.wraps = circular and locus.end > length
     return locus
+
+
+def peak_clusters(loci: list[Locus], gap: int = 0) -> list[int | None]:
+    """Cluster index per locus: peak loci of one contig and strand whose spans overlap, or lie
+    at most ``gap`` bases apart, share a cluster (background loci: None).
+
+    Reported only (``cluster_id``, ``cluster_size``, ``cluster_count``), never used by the
+    filters: ragged 5' isoforms of one small RNA (WsnRNA-46 in Aag2 cells) are split into
+    several weaker peaks, and merging them would also join distinct small RNAs. Loci crossing
+    the origin of a circular contig are not chained with the loci at its start.
+    """
+    out: list[int | None] = [None] * len(loci)
+    order = sorted((i for i, l in enumerate(loci) if l.kind == "peak"),
+                   key=lambda i: (loci[i].genome, loci[i].contig, loci[i].strand, loci[i].start))
+    n, key, end = -1, None, None
+    for i in order:
+        l = loci[i]
+        k = (l.genome, l.contig, l.strand)
+        if k != key or l.start > end + gap:
+            n, key, end = n + 1, k, l.end
+        else:
+            end = max(end, l.end)
+        out[i] = n
+    return out
+
+
+def merge_transcripts(loci: list[Locus], gap: int) -> list[Locus]:
+    """Add ``transcript`` loci: chains of loci (peak and background) of one contig and strand at
+    most ``gap`` bases apart, quantified as a whole.
+
+    A long or degraded small RNA (Mtb mcr7, 350 nt) has no dominant 5' end: its reads end up in
+    many weak peaks and background fragments, each below the expression threshold, while the
+    whole transcript is above it. Chains of two or more loci give one transcript locus; the
+    loci themselves are kept, so transcript loci overlap them and share their reads. Report only
+    (never candidates; most of them are mRNA fragments, and a chain can run into the
+    neighbouring genes). Loci crossing the origin are not chained.
+    """
+    if gap <= 0:
+        return loci
+    by: dict[tuple, list[Locus]] = defaultdict(list)
+    for l in loci:
+        if not l.wraps:
+            by[(l.genome, l.contig, l.strand)].append(l)
+    out = list(loci)
+    for runs in by.values():
+        runs.sort(key=lambda l: (l.start, l.end))
+        cur: list[Locus] = []
+        end = 0
+        for l in runs + [None]:
+            if l is not None and cur and l.start <= end + gap:
+                cur.append(l)
+                end = max(end, l.end)
+                continue
+            if len(cur) > 1:
+                first = cur[0]
+                out.append(Locus(first.genome, first.contig, first.strand, first.start, end,
+                                 [m for c in cur for m in c.members], kind="transcript"))
+            cur, end = ([l], l.end) if l is not None else ([], 0)
+    return out
 
 
 def load_counts(path: str):
@@ -194,32 +258,73 @@ def load_counts(path: str):
 
 
 def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs_path,
-             merge_gap=0, min_rpm=5.0, min_count=1, min_samples=None, n_thre=0.5, penalty=0.1,
+             merge_gap=0, min_rpm=5.0, min_count=5, min_samples=None, n_thre=0.5, penalty=0.1,
              min_five=0.5, min_three=0.0, peaks=True, peak_window=2, peak_pvalue=0.001,
              background_flank=50, satellite_distance=10, satellite_fraction=0.1,
-             min_isolation=0.5, five_filter="dominant", min_five_fraction=0.5, five_jitter=1):
+             min_isolation=0.5, five_filter="dominant", min_five_fraction=0.5, five_jitter=1,
+             exclude_structural="none", min_rpm_genome=0.0, min_exact_fraction=0.0,
+             groups=None, min_samples_scope="all", cluster_gap=0, transcript_gap=0,
+             control_group=None, min_enrichment=0.0):
+    """groups: sample -> group (e.g. sex, tissue). With min_samples_scope "group" a locus passes
+    the expression filter when it passes in min_samples samples of at least one group (default
+    group size - 1, at least 1), so a small RNA of one condition is not rejected by the others.
+    cluster_gap: see peak_clusters (report only). transcript_gap: see merge_transcripts (report
+    only).
+
+    control_group: the group of control samples (symbiont-free, e.g. tetracycline-treated, or
+    another tissue). Expression is then judged on the other samples only, and ``enrichment`` is
+    the mean RPM in the other samples over the mean RPM in the controls, one read added to every
+    library; with min_enrichment > 0 a locus must reach it. A locus as strong in the controls as in the infected samples is host
+    sequence, contamination or cross-talk rather than a symbiont small RNA."""
     if five_filter not in FIVE_FILTERS:
         raise ValueError(f"five_filter must be one of {FIVE_FILTERS}")
+    if exclude_structural not in STRUCTURAL_FILTERS:
+        raise ValueError(f"exclude_structural must be one of {STRUCTURAL_FILTERS}")
+    if min_samples_scope not in ("all", "group"):
+        raise ValueError("min_samples_scope must be all or group")
     samples, counts = load_counts(counts_path)
     library = {r["sample"]: float(r["reads_kept"]) for r in read_tsv(libraries_path)}
     genomes = {g["name"]: g for g in read_tsv(genomes_path)}
     contigs = {(c["genome"], c["contig"]): c for c in read_tsv(contigs_path)}
+    group_need: dict[str, int] = {}
+    sample_group: list[str] = []
+    if min_samples_scope == "group" or control_group:
+        what = "control_group" if control_group else "min_samples_scope group"
+        missing = [s for s in samples if not (groups or {}).get(s)]
+        if missing:
+            raise ValueError(f"{what}: no group for samples {missing}")
+        sample_group = [groups[s] for s in samples]
+    is_control = [bool(control_group) and g == control_group for g in sample_group] \
+        or [False] * len(samples)
+    if control_group:
+        if not any(is_control):
+            raise ValueError(f"control_group {control_group!r}: no sample in this group")
+        if all(is_control):
+            raise ValueError(f"control_group {control_group!r}: every sample is a control")
+    if min_samples_scope == "group":
+        for g in sorted(set(sample_group) - {control_group}):
+            size = sample_group.count(g)
+            group_need[g] = min(size, min_samples) if min_samples is not None else max(1, size - 1)
+            if size < 2:
+                print(f"warning: group {g!r} has {size} sample: one sample is enough there "
+                      "(check the group column)", file=sys.stderr)
     if min_samples is None:
-        min_samples = max(1, len(samples) - 1)
+        min_samples = max(1, len(samples) - sum(is_control) - 1)
 
     grouped: dict[tuple, list[Member]] = defaultdict(list)
     genome_totals: dict[str, list[float]] = defaultdict(lambda: [0.0] * len(samples))
     with open_text(alignments_path) as fh:
         fh.readline()
         for line in fh:
-            rid, genome, contig, start, end, strand, weight, _ = line.rstrip("\n").split("\t")
+            rid, genome, contig, start, end, strand, weight, mm = line.rstrip("\n").split("\t")
             g = genomes[genome]
             seq, row = counts[rid]
             if not int(g["min_length"]) <= len(seq) <= int(g["max_length"]):
                 continue
             w = float(weight)
             grouped[(genome, contig, strand)].append(
-                Member(rid, int(start), int(end), w, w * sum(row), tuple(w * c for c in row)))
+                Member(rid, int(start), int(end), w, w * sum(row), tuple(w * c for c in row),
+                       int(mm) if mm.isdigit() else 99))   # unknown: not counted as exact
             totals = genome_totals[genome]
             for i, c in enumerate(row):
                 totals[i] += w * c
@@ -238,7 +343,9 @@ def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs
             for locus in split_peaks(block, peak_window, peak_pvalue, background_flank, merge_gap,
                                      satellite_distance, satellite_fraction):
                 loci.append(fold_origin(locus, length, circular))
+    loci = merge_transcripts(loci, transcript_gap)
     loci.sort(key=lambda l: (l.genome, l.contig, l.start, l.strand))
+    clusters = peak_clusters(loci, cluster_gap)
 
     rows, reads = [], []
     serial: dict[str, int] = defaultdict(int)
@@ -247,6 +354,7 @@ def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs
         locus_id = f"{locus.genome}_{serial[locus.genome]:05d}"
         length = int(contigs[(locus.genome, locus.contig)]["length"])
         per_sample = [0.0] * len(samples)
+        exact = 0.0  # reads aligned without mismatches
         per_read: dict[str, float] = defaultdict(float)
         five: dict[int, float] = defaultdict(float)
         three: dict[int, float] = defaultdict(float)
@@ -256,6 +364,8 @@ def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs
                 per_sample[i] += m.weight * c
             w = m.weight * sum(row)
             per_read[m.read_id] += w
+            if m.mismatches == 0:
+                exact += w
             five_pos, three_pos = (m.start, m.end - 1) if locus.strand == "+" else (m.end - 1, m.start)
             five[five_pos] += w
             three[three_pos] += w
@@ -271,14 +381,34 @@ def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs
         three_score, three_dom = end_score(three, n_thre, penalty)
         five_jit = jitter_fraction(five, five_jitter)
         # A sample counts when the locus is expressed above the local background in it.
+        # min_rpm_genome: the same per million reads of this genome in the sample, so that the
+        # threshold follows the load of a symbiont (library RPM alone gets lenient when the
+        # focus genome holds a large share of the library).
         background = locus.background or [0.0] * len(samples)
-        n_pass = 0
-        for c, b, s in zip(per_sample, background, samples):
+        passed = []
+        for c, b, s, t in zip(per_sample, background, samples, totals):
             net = c - b
             net_rpm = net / library[s] * 1e6 if library.get(s) else 0.0
-            if net >= min_count and net_rpm >= min_rpm and (
-                    b <= 0 or poisson_significant(c, b, peak_pvalue)):
-                n_pass += 1
+            net_rpm_genome = net / t * 1e6 if t else 0.0
+            passed.append(net >= min_count and net_rpm >= min_rpm and net_rpm_genome >= min_rpm_genome
+                          and (b <= 0 or poisson_significant(c, b, peak_pvalue)))
+        n_pass = sum(passed)
+        if group_need:
+            expr_pass = any(sum(p for p, gg in zip(passed, sample_group) if gg == g) >= need
+                            for g, need in group_need.items())
+        else:
+            expr_pass = sum(p for p, c in zip(passed, is_control) if not c) >= min_samples
+        if control_group:
+            # one read added to every library, in RPM, so a locus absent from the controls gets
+            # a finite value that grows with its expression
+            plus = [(c + 1) / library[s] * 1e6 if library.get(s) else 0.0
+                    for c, s in zip(per_sample, samples)]
+            case = [r for r, c in zip(plus, is_control) if not c]
+            ctl = [r for r, c in zip(plus, is_control) if c]
+            enrichment = (sum(case) / len(case)) / max(sum(ctl) / len(ctl), 1e-12)
+            enrich_pass = enrichment >= min_enrichment - 1e-9
+        else:
+            enrichment, enrich_pass = "", True
 
         ann = annotations.get(locus.genome)
         if ann:
@@ -286,11 +416,21 @@ def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs
             if locus.wraps:
                 feats += ann.overlaps(locus.contig, 0, locus.end - length)
             annotation = describe(feats, locus.strand)
+            struct = structural(feats, locus.strand)
         else:
             annotation = {"annotation_class": "NA", "annotation_types": "", "annotation_names": "",
                           "annotation_orientation": ""}
+            struct = ""
+        struct_pass = not ((exclude_structural == "any" and struct)
+                           or (exclude_structural == "sense" and struct == "sense"))
+        # Reads of another organism (a missing genome) land on conserved sequence with
+        # mismatches: the false positives of the spider mite negative control had 0% exact
+        # reads, its known small RNAs 85-97%. Off by default: a strain different from the
+        # reference gives real loci on SNPs 0% too.
+        total = sum(per_sample)
+        exact_fraction = exact / total if total else 0.0
+        exact_pass = exact_fraction >= min_exact_fraction - 1e-9
 
-        expr_pass = n_pass >= min_samples
         if five_filter == "dominant":
             five_pass = five_dom >= min_five_fraction - 1e-9
         elif five_filter == "jitter":
@@ -313,15 +453,33 @@ def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs
             "five_jitter_fraction": round(five_jit, 4),
             "three_score": round(three_score, 4), "three_dominant_fraction": round(three_dom, 4),
             "isolation": round(locus.isolation, 4),
-            **annotation,
+            **annotation, "structural": struct, "exact_fraction": round(exact_fraction, 4),
             "expression_pass": int(expr_pass), "ends_pass": int(ends_pass),
-            "pass": int(candidate and expr_pass and ends_pass),
+            "structural_pass": int(struct_pass), "exact_pass": int(exact_pass),
+            "enrichment": round(enrichment, 3) if enrichment != "" else "",
+            "enrichment_pass": int(enrich_pass),
+            "pass": int(candidate and expr_pass and ends_pass and struct_pass and exact_pass
+                        and enrich_pass),
         }
         for s, c, r, rg in zip(samples, per_sample, rpm, rpm_genome):
             row[f"count_{s}"] = round(c, 3)
             row[f"rpm_{s}"] = round(r, 3)
             row[f"rpm_genome_{s}"] = round(rg, 3)
         rows.append(row)
+
+    # cluster_id: the most abundant peak locus of the cluster (ties: the first one)
+    members: dict[int, list[dict]] = defaultdict(list)
+    for row, c in zip(rows, clusters):
+        if c is not None:
+            members[c].append(row)
+    summary = {}
+    for c, group in members.items():
+        lead = max(enumerate(group), key=lambda ir: (ir[1]["total_count"], -ir[0]))[1]
+        summary[c] = (lead["locus_id"], len(group),
+                      round(sum(r["total_count"] for r in group), 3))
+    for row, c in zip(rows, clusters):
+        cid, size, count = summary[c] if c is not None else ("", 0, 0.0)
+        row.update(cluster_id=cid, cluster_size=size, cluster_count=count)
     return samples, rows, reads
 
 
@@ -330,7 +488,10 @@ LOCUS_COLUMNS = [
     "locus_type", "rep_id", "rep_sequence", "rep_length", "rep_start", "rep_end", "unique_reads",
     "total_count", "background_count", "samples_passing_rpm", "five_score", "five_dominant_fraction",
     "five_jitter_fraction", "three_score", "three_dominant_fraction", "isolation", "annotation_class", "annotation_types",
-    "annotation_names", "annotation_orientation", "expression_pass", "ends_pass", "pass",
+    "annotation_names", "annotation_orientation", "structural", "exact_fraction",
+    "expression_pass", "ends_pass", "structural_pass", "exact_pass", "enrichment",
+    "enrichment_pass", "pass",
+    "cluster_id", "cluster_size", "cluster_count",
 ]
 READ_COLUMNS = ["locus_id", "read_id", "sequence", "start", "end", "weight", "count"]
 
@@ -346,5 +507,6 @@ def write_fasta(path: str, rows: list[dict]) -> None:
             if r["pass"]:
                 fh.write(f">{r['locus_id']} {r['genome']}|{r['contig']}:{r['rep_start']}-"
                          f"{r['rep_end']}({r['strand']}) locus={r['start']}-{r['end']} "
-                         f"count={r['total_count']} class={r['annotation_class']}\n"
+                         f"count={r['total_count']} class={r['annotation_class']}"
+                         f"{' structural=' + r['structural'] if r.get('structural') else ''}\n"
                          f"{r['rep_sequence']}\n")

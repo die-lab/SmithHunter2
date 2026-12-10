@@ -10,7 +10,8 @@ threads: 8
 #   role: exclude  -> the genome only competes for reads; its reads are counted, then dropped
 #   topology: circular -> reads across the origin are handled automatically
 #   length: [min, max] -> read length range for this genome (default: trimming range)
-#   targets: ago | bacterial | none -> interaction model used by module B (not yet implemented)
+#   targets: ago | bacterial | none -> old per-genome field: read as 'all target sets of that mode'
+#                                       (prefer `target_sets: [...]` below)
 genomes:
   mito:
     fasta: data/organism_mt.fasta
@@ -26,7 +27,7 @@ genomes:
   #   role: focus
   #   topology: circular
   #   length: [18, 40]
-  #   targets: bacterial
+  #   target_sets: [symbiont_mrna]   # its small RNAs are tested against bacterial mRNAs (see below)
 
 # Reads aligning equally well to more than one genome, at least one of them focus:
 #   discard -> dropped; report -> listed in origin tables, not used for loci;
@@ -66,10 +67,27 @@ loci:
   background_flank: 50   # bases on each side used to estimate the background
   satellite_distance: 10 # a weak peak this close to a stronger one ...
   satellite_fraction: 0.1  # ... with less than this share of its reads joins it
+  cluster_gap: 0         # peak loci overlapping or this close share a cluster_id (report only)
+  transcript_gap: 0      # > 0: background fragments this close form 'transcript' loci (report only)
+  control_group: null    # group (samples table) of symbiont-free controls: expression judged on
+                         # the other samples, `enrichment` reported
+  min_enrichment: 0      # with control_group: mean RPM others / controls (+1 read per library)
   multimap: fractional   # fractional | unique (within one genome)
   min_rpm: 5             # reads per million (library total) in one sample
-  min_count: 5           # and at least this many reads in that sample
+  min_count: 5           # and at least this many reads above background in that sample
+  min_rpm_genome: 0      # and per million reads of the locus' genome in that sample (0 = off)
   min_samples: null      # samples that must reach min_rpm; null -> number of samples - 1
+  min_samples_scope: all # all | group: min_samples within one group (samples.tsv column `group`)
+  # Loci overlapping structural RNAs (tRNA, rRNA, tmRNA, RNase P, SRP, 6S, snoRNA...; needs the
+  # genome annotation): none = keep (tRNA fragments can be real small RNAs), sense = drop the
+  # fragments of the RNA itself, any = drop both strands. Always reported in loci.tsv (column
+  # `structural`). For a bacterial symbiont `sense` is advised (wAlbB benchmark: 25% of the
+  # candidates, 58% of their reads were sense fragments of tRNA / rRNA / 6S RNA).
+  exclude_structural: none
+  # Share of the locus reads aligned without mismatches (0 = off). Reads of an organism missing
+  # from the reference fall on conserved sequence with mismatches (spider mite benchmark: false
+  # positives 0%, known small RNAs 85-97%). Keep off when the reference is another strain.
+  min_exact_fraction: 0
 
 ends:
   n_thre: 0.5            # fraction of reads used to find the dominant end positions
@@ -91,7 +109,7 @@ ends:
 # ---------------------------------------------------------------------------------------
 # Module B (target prediction): snakemake -s workflow/Snakefile --cores 8 targets
 # Every target set is checked with the general seed-based logic; `mode: bacterial` is
-# opt-in (not implemented yet). A focus genome is tested against the sets listed in its
+# opt-in (see the commented example below). A focus genome is tested against the sets listed in its
 # `target_sets` (e.g. `target_sets: [host]`), or against all sets when it lists none.
 target_sets:
   host:
@@ -101,18 +119,49 @@ target_sets:
     # region_table: data/regions.tsv         # table: transcript, region, start, end (1-based)
     regions: [three_prime_UTR]               # also: five_prime_UTR, CDS, transcript
     whole_transcript_if_no_utr: false
+    # Per-set overrides of the scoring options of `targets` below (predictors, support_from,
+    # intarna_prefilter, prefilter_keep_classes, ...), e.g. predictors: [intarna]
+  # Bacterial mode (bacterial small RNA -> bacterial mRNA, e.g. Hfq-dependent sRNAs): IntaRNA over
+  # a window around the start codon of every CDS, no seed position, no RNAhybrid.
+  # symbiont_mrna:
+  #   mode: bacterial
+  #   genome: data/symbiont.fasta
+  #   annotation: data/symbiont.gff3       # GFF3 with CDS features (NCBI, Prokka, Bakta, ...)
+  #   window: [-200, 100]                  # relative to the start codon (A of AUG = +1)
+  #   topology: circular                   # windows continue across the origin (default: linear,
+  #                                        # windows are cut at contig ends)
+  #   # circular_contigs: [chr1]           # or name the circular contigs (replaces topology)
+  #   seed_bp: 7                           # IntaRNA seed, any position; 6-7 usual
+  #   # no_seed: true                      # no seed requirement at all
+  #   # acc_window: 150                    # IntaRNA --tAccW / --tAccL (local accessibility)
+  #   # acc_length: 100
+  #   temperature: 30                      # growth temperature of the study (default: targets.temperature)
 
 targets:
   candidates: results/discovery/candidates.fasta   # edit a copy to review candidates
   seed: [2, 8]                                     # guide positions; v0 used [4, 10]
   decoys: 20                                       # dinucleotide-shuffled decoys each
-  # Step 2: energy scores of the sites, q-values from the decoys (see README)
-  predictors: [intarna, rnahybrid]                 # [] -> seed sites only
-  fdr: 0.05                                        # q-value threshold of `support`
-  score_weak_sites: false                          # 6mer, offset-6mer: listed, not scored
-  # temperature: 25         # IntaRNA, Celsius; default: precursors.temperature, else 37.
-  #                         # RNAhybrid has no temperature option (37 C parameters).
-  # calibration_windows: 2000  # RNAcalibrate sample of the regions; 0 -> rank by MFE
+  decoy_mode: shuffle                              # or match_seed_gc / keep_seed (see README)
+  # Predictors COMPUTED. Not set = by mode: ago -> intarna + rnahybrid, bacterial -> intarna only,
+  # cross-kingdom -> both (the last one only through `score-sites --mode`). [] = seed sites only.
+  # A skipped predictor costs nothing and its columns stay empty. See README "Choosing and
+  # ignoring predictors".
+  # predictors: [intarna, rnahybrid]
+  # Predictors that COUNT when calling sites (default: all computed). A predictor listed in
+  # `predictors` but not here is reported but ignored. Calls are the union: a site is called
+  # when ANY counted predictor has q <= fdr, `called_by` says which, `best_q` is the smallest q.
+  # support_from: [intarna, rnahybrid]
+  score_weak_sites: false                          # also score 6mer / offset-6mer (many more runs)
+  temperature: 37                                  # deg C for IntaRNA: SET IT for your organism (not set: precursors.temperature, else 37 with a warning)
+  calibrate_samples: 1000                          # RNAcalibrate sample size per small RNA (0: preset)
+  intarna_prefilter: 1.0                           # <1: IntaRNA only on this best share of sites by RNAhybrid MFE.
+  #                                                  RISK: IntaRNA-only candidates are lost (see README); do not
+  #                                                  use it when IntaRNA suits the data better. Cost: prefilter_summary.tsv
+  prefilter_by: rnahybrid                          # the cheap predictor that decides what IntaRNA sees
+  prefilter_keep_classes: [8mer]                   # classes IntaRNA always scores in full despite the prefilter
+  rnahybrid_batch: 2000                            # sites per RNAhybrid process (0: one per site); same numbers
+  intarna_batch: 50                                # windows per IntaRNA process (0: one per site); same numbers
+  fdr: 0.05                                        # q-value threshold for "support"
 
 # ---------------------------------------------------------------------------------------
 # Module B (precursor folding): snakemake -s workflow/Snakefile --cores 8 precursors

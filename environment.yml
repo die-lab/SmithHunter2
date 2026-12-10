@@ -16,3 +16,7 @@ dependencies:
   - rnahybrid>=2.1.2
   - viennarna>=2.6
   - pytest
+  # module B
+  - intarna>=3.4
+  - rnahybrid>=2.1.2
+  - viennarna>=2.6
