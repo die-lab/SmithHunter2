@@ -236,6 +236,9 @@ Main columns of `loci.tsv`:
 | `rpm_genome_<sample>` | reads per million of the reads assigned to that genome |
 | `five_score`, `three_score` | end precision (see above); `*_dominant_fraction` = share of the top position; `five_jitter_fraction` = share within `five_jitter` nt of it |
 | `isolation` | share of the reads starting near the peak that belong to the locus |
+| `rep_fraction` | share of the locus reads that are its representative sequence (report only) |
+| `isoforms_eff` | effective number of distinct sequences, exp(Shannon entropy): 1 = one sequence, k = k equally common ones; errors and tails count, so deep loci sit above 1 (report only) |
+| `length_iqr` | interquartile range of read lengths in nt, weighted by reads (report only) |
 | `annotation_class`, `annotation_orientation` | most specific overlapping GFF3 feature and its strand relation |
 | `structural` | `sense` / `antisense` when the locus overlaps a structural RNA (by GFF type, or by gene name / product for ncRNA, exon and gene features), empty otherwise |
 | `exact_fraction` | share of the reads aligned without mismatches |

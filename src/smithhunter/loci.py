@@ -38,6 +38,7 @@ from .annotate import Annotation, describe, structural
 # SRP, 6S, snoRNA, ...) are kept out of the candidates. "none" keeps all (tRNA fragments can be
 # real small RNAs); "sense" drops fragments of the RNA itself; "any" drops both strands.
 STRUCTURAL_FILTERS = ("none", "sense", "any")
+from .diversity import sequence_diversity
 from .ends import FIVE_FILTERS, end_score, jitter_fraction
 from .seqio import open_text, read_tsv
 
@@ -380,6 +381,7 @@ def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs
         five_score, five_dom = end_score(five, n_thre, penalty)
         three_score, three_dom = end_score(three, n_thre, penalty)
         five_jit = jitter_fraction(five, five_jitter)
+        diversity = sequence_diversity(per_read, {r: counts[r][0] for r in per_read})
         # A sample counts when the locus is expressed above the local background in it.
         # min_rpm_genome: the same per million reads of this genome in the sample, so that the
         # threshold follows the load of a symbiont (library RPM alone gets lenient when the
@@ -453,6 +455,9 @@ def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs
             "five_jitter_fraction": round(five_jit, 4),
             "three_score": round(three_score, 4), "three_dominant_fraction": round(three_dom, 4),
             "isolation": round(locus.isolation, 4),
+            "rep_fraction": round(diversity["rep_fraction"], 4),
+            "isoforms_eff": round(diversity["isoforms_eff"], 3),
+            "length_iqr": diversity["length_iqr"],
             **annotation, "structural": struct, "exact_fraction": round(exact_fraction, 4),
             "expression_pass": int(expr_pass), "ends_pass": int(ends_pass),
             "structural_pass": int(struct_pass), "exact_pass": int(exact_pass),
@@ -487,7 +492,8 @@ LOCUS_COLUMNS = [
     "locus_id", "genome", "contig", "start", "end", "strand", "span", "wraps_origin",
     "locus_type", "rep_id", "rep_sequence", "rep_length", "rep_start", "rep_end", "unique_reads",
     "total_count", "background_count", "samples_passing_rpm", "five_score", "five_dominant_fraction",
-    "five_jitter_fraction", "three_score", "three_dominant_fraction", "isolation", "annotation_class", "annotation_types",
+    "five_jitter_fraction", "three_score", "three_dominant_fraction", "isolation",
+    "rep_fraction", "isoforms_eff", "length_iqr", "annotation_class", "annotation_types",
     "annotation_names", "annotation_orientation", "structural", "exact_fraction",
     "expression_pass", "ends_pass", "structural_pass", "exact_pass", "enrichment",
     "enrichment_pass", "pass",
