@@ -24,9 +24,43 @@ def cmd_collapse(args):
         if not path:
             sys.exit(f"--sample expects NAME=PATH, got {item!r}")
         samples.setdefault(name, []).append(path)
-    names, ordered, stats = collapse(samples, args.min_length, args.max_length)
+    from .libcheck import check_libraries, fastp_input_reads
+    if args.fastp and len(args.fastp) != len(samples):
+        sys.exit("--fastp needs one fastp JSON per sample, in the order of --sample")
+    diagnostics: dict = {}
+    names, ordered, stats = collapse(samples, args.min_length, args.max_length, diagnostics)
+    raw = {n: fastp_input_reads(p) for n, p in zip(samples, args.fastp)} if args.fastp else None
+    problems = check_libraries(stats, diagnostics, raw, args.min_length, args.max_length,
+                               args.min_kept_fraction)
     write_outputs(names, ordered, stats, args.fasta, args.counts, args.libraries)
     print(f"{len(ordered)} unique sequences from {sum(s['reads_kept'] for s in stats)} reads")
+    if problems:
+        print("\n".join(["", "WARNING: libraries with few reads in the length window "
+                          "(column `flag` = low_kept in the libraries table):"]
+                         + [f"  {m}" for m in problems]), file=sys.stderr)
+        if args.on_low_kept == "fail":
+            sys.exit("collapse: stopped because of the libraries above, so that an untrimmed "
+                     "library does not end as an empty result. Fix the trimming, or set "
+                     "trimming.low_kept: warn (or lower trimming.min_kept_fraction) to go on.")
+
+
+def cmd_detect_adapter(args):
+    from itertools import islice
+
+    from .libcheck import best_adapter, detect_adapters
+    from .seqio import read_fastq_sequences
+    for path in args.fastq:
+        n, rows = detect_adapters(islice(read_fastq_sequences(path), args.reads),
+                                  max_reads=args.reads)
+        print(f"== {path}: {n} reads scanned")
+        for r in rows:
+            print(f"  {r['fraction']:7.1%}  {r['sequence']:<26} {r['adapter']}")
+        best = best_adapter(rows, args.min_fraction)
+        if best:
+            print(f"  -> trimming.adapter_r1: {best['sequence']}")
+        else:
+            print(f"  -> no panel adapter in >= {args.min_fraction:.0%} of the reads "
+                  "(already trimmed, another kit, or fastp autodetection)")
 
 
 def cmd_build_ref(args):
@@ -366,7 +400,22 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--fasta", required=True)
     s.add_argument("--counts", required=True)
     s.add_argument("--libraries", required=True)
+    s.add_argument("--fastp", nargs="*", default=[],
+                   help="fastp JSON reports, one per sample in the order of --sample: the kept "
+                        "fraction is then computed on the reads that entered fastp")
+    s.add_argument("--min-kept-fraction", type=float, default=0.05,
+                   help="flag a sample when fewer reads than this fraction are in the window")
+    s.add_argument("--on-low-kept", choices=["fail", "warn"], default="fail",
+                   help="fail (default) or only warn when a sample is flagged")
     s.set_defaults(func=cmd_collapse)
+
+    s = sub.add_parser("detect-adapter",
+                       help="look for known small RNA 3' adapters in FASTQ files")
+    s.add_argument("fastq", nargs="+")
+    s.add_argument("--reads", type=int, default=200_000, help="reads scanned per file")
+    s.add_argument("--min-fraction", type=float, default=0.2,
+                   help="share of reads an adapter needs to be suggested")
+    s.set_defaults(func=cmd_detect_adapter)
 
     s = sub.add_parser("build-ref", help="combine all genomes into one reference")
     s.add_argument("--spec", required=True, help="JSON of the 'genomes' config block")

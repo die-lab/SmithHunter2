@@ -10,6 +10,10 @@ SH = f"PYTHONPATH={SRC} python -m smithhunter"
 TRIM = config.get("trimming", {})
 MIN_LEN = int(TRIM.get("min_length", 18))
 MAX_LEN = int(TRIM.get("max_length", 35))
+MIN_KEPT_FRACTION = float(TRIM.get("min_kept_fraction", 0.05))
+LOW_KEPT = TRIM.get("low_kept", "fail")
+if LOW_KEPT not in ("fail", "warn"):
+    raise ValueError("config: trimming.low_kept must be fail or warn")
 MAPPING = config.get("mapping", {})
 LOCI = config.get("loci", {})
 ASSIGNMENT = config.get("assignment") or {}
@@ -122,3 +126,18 @@ def genomes_of_set(name):
 
 AGO_SETS = [s for s in TARGET_SETS if set_mode(s) == "ago" and genomes_of_set(s)]
 BACTERIAL_SETS = [s for s in TARGET_SETS if set_mode(s) == "bacterial" and genomes_of_set(s)]
+
+
+def warn_flagged_libraries():
+    """At the end of a run, repeat the libraries flagged by `collapse` (trimming.low_kept: warn),
+    so that a result built on an untrimmed library is not read as a clean empty result."""
+    path = OUT / "collapsed/libraries.tsv"
+    if not path.exists():
+        return
+    with open(path) as fh:
+        flagged = [r for r in csv.DictReader(fh, delimiter="\t") if r.get("flag") == "low_kept"]
+    if flagged:
+        print("\nWARNING: " + ", ".join(f"{r['sample']} ({float(r['kept_fraction']):.1%} of reads "
+              f"in the length window)" for r in flagged) + " - see collapsed/libraries.tsv and "
+              "logs/collapse.log: results for these libraries are not trustworthy.\n",
+              file=sys.stderr)

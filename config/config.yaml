@@ -54,6 +54,12 @@ trimming:
   min_length: 18
   max_length: 35
   extra: ""                                  # extra fastp arguments
+  # Guard against untrimmed libraries: a sample with fewer reads in the length window than
+  # this share of the reads that entered fastp stops the run (wrong or undetected adapter,
+  # fastp options dropping reads). The error names the adapter found in the long reads,
+  # if one of a known panel (see `python -m smithhunter detect-adapter`).
+  min_kept_fraction: 0.05
+  low_kept: fail                             # fail | warn (flag in collapsed/libraries.tsv)
 
 mapping:
   mismatches: 1      # bowtie -v

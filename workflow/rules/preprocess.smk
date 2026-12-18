@@ -19,13 +19,17 @@ rule fastp:
 
 rule collapse:
     input:
-        expand(OUT / "trimmed/{sample}.fastq.gz", sample=SAMPLES),
+        reads=expand(OUT / "trimmed/{sample}.fastq.gz", sample=SAMPLES),
+        fastp=expand(OUT / "qc/{sample}.fastp.json", sample=SAMPLES),
     output:
         fasta=OUT / "collapsed/unique.fa",
         counts=OUT / "collapsed/counts.tsv.gz",
         libraries=OUT / "collapsed/libraries.tsv",
     params:
-        samples=lambda wc, input: " ".join(f"{s}={p}" for s, p in zip(SAMPLES, input)),
+        samples=lambda wc, input: " ".join(f"{s}={p}" for s, p in zip(SAMPLES, input.reads)),
+        # a library with almost no reads in the length window (untrimmed adapter, fastp
+        # options dropping reads) stops the run instead of ending as an empty result
+        check=f"--min-kept-fraction {MIN_KEPT_FRACTION} --on-low-kept {LOW_KEPT}",
     log:
         OUT / "logs/collapse.log",
     conda:
@@ -33,4 +37,4 @@ rule collapse:
     shell:
         "{SH} collapse --sample {params.samples} --min-length {GLOBAL_MIN} "
         "--max-length {GLOBAL_MAX} --fasta {output.fasta} --counts {output.counts} "
-        "--libraries {output.libraries} > {log} 2>&1"
+        "--libraries {output.libraries} --fastp {input.fastp} {params.check} > {log} 2>&1"
