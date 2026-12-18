@@ -258,6 +258,34 @@ def load_counts(path: str):
     return samples, counts
 
 
+def check_library_groups(rows, sample_group, samples, control_group=None):
+    """Refuse groups whose libraries have (almost) no reads in the length window.
+
+    ``collapse`` flags such samples (``flag`` = ``low_kept``); with ``trimming.low_kept: warn``
+    they reach this step. A flagged control sample makes ``enrichment`` meaningless: its
+    library size is tiny, so the one read added to every library becomes a huge RPM and every
+    locus looks as strong in the controls (seen on SRP301697: controls that were long-RNA
+    libraries, mean enrichment 0.000, no candidate). A group made only of flagged samples
+    cannot be judged either. Remove those samples from the sample sheet or fix their trimming.
+    """
+    flagged = {r["sample"] for r in rows if r.get("flag") == "low_kept"
+               or float(r.get("reads_kept") or 0) == 0}
+    if not flagged or not sample_group:
+        return
+    group_of = dict(zip(samples, sample_group))
+    bad_controls = sorted(s for s in flagged if control_group and group_of.get(s) == control_group)
+    if bad_controls:
+        raise ValueError(f"control_group {control_group!r}: samples {bad_controls} have almost no "
+                         "reads in the length window (flag low_kept in collapsed/libraries.tsv), "
+                         "so enrichment over the controls would be meaningless. Fix their "
+                         "trimming (per-sample `adapter` column) or remove them from the samples")
+    for g in sorted(set(sample_group)):
+        members = [s for s in samples if group_of[s] == g]
+        if all(s in flagged for s in members):
+            raise ValueError(f"group {g!r}: every sample ({members}) has almost no reads in the "
+                             "length window (flag low_kept in collapsed/libraries.tsv)")
+
+
 def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs_path,
              merge_gap=0, min_rpm=5.0, min_count=5, min_samples=None, n_thre=0.5, penalty=0.1,
              min_five=0.5, min_three=0.0, peaks=True, peak_window=2, peak_pvalue=0.001,
@@ -302,6 +330,7 @@ def discover(alignments_path, counts_path, libraries_path, genomes_path, contigs
             raise ValueError(f"control_group {control_group!r}: no sample in this group")
         if all(is_control):
             raise ValueError(f"control_group {control_group!r}: every sample is a control")
+    check_library_groups(read_tsv(libraries_path), sample_group, samples, control_group)
     if min_samples_scope == "group":
         for g in sorted(set(sample_group) - {control_group}):
             size = sample_group.count(g)

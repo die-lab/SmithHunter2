@@ -16,6 +16,10 @@ include: "rules/report.smk"
 include: "rules/summary.smk"
 
 
+onsuccess:
+    warn_flagged_libraries()
+
+
 rule all:
     input:
         OUT / "discovery/loci.tsv",

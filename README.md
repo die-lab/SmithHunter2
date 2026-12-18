@@ -166,6 +166,7 @@ Other settings, with their defaults:
 | `assignment.mode` / `evil_max_diff` | `best` / 0 | genome choice: `best`, `severe` or `evil`, and the tolerance of `evil` (see above) |
 | `trimming.adapter_r1` / `adapter_r2` | TruSeq small RNA | 3' adapters; empty for fastp autodetection |
 | `trimming.min_length` / `max_length` | 18 / 35 | read length range kept |
+| `trimming.min_kept_fraction` / `low_kept` | 0.05 / `fail` | a sample with fewer reads in the length range than this share of its raw reads stops the run (`warn`: go on, flag it); see "Untrimmed libraries" |
 | `mapping.mismatches` | 1 | bowtie `-v` |
 | `mapping.max_hits` | 50 | reads with more equally good alignments go to `too_many_hits` |
 | `loci.merge_gap` | 0 | join alignments closer than this many bases into one block |
@@ -207,6 +208,46 @@ Example (a real locus, 102 reads, 5' ends at +1: 16, +2: 39, +3: 5, +4: 32, 10 e
 the dominant fraction is 39/102 = 0.38 and fails at 0.5; with `jitter` the share within
 1 nt of +2 is (16 + 39 + 5)/102 = 0.59 and passes; within 2 nt it would be 0.91.
 
+### Untrimmed libraries and adapter detection
+
+A library whose 3' adapter is not removed keeps every read at full sequencing length, outside
+the length range: nothing maps and, without a check, the run would end cleanly with an empty
+`loci.tsv` that reads as "no small RNAs here". This happens when a study used another kit than
+the configured adapter and fastp autodetection misses it (seen on SRP068726, whose reads carry
+the old `CTGTAGGCACCATCAAT` linker: 5 M reads in, 5 M out, all 50 nt), or when
+`trimming.extra` drops most reads (e.g. `--length_limit`).
+
+`collapse` compares, per sample, the reads in the length range with the reads that entered
+fastp. Below `trimming.min_kept_fraction` (default 5%; real small RNA libraries usually keep
+well above 20%) the run stops with a message per sample, which gives the most common read length
+and, when one of a panel of known small RNA 3' adapters is in the long reads, the adapter to set.
+With `trimming.low_kept: warn` the run goes on, the sample is flagged (`flag` = `low_kept` in
+`collapsed/libraries.tsv`) and the warning is repeated at the end of the run.
+
+One study can mix kits, or raw and already trimmed libraries (SRP301697: 10 libraries at 22 nt,
+6 at 50 nt). The sample sheet takes an optional `adapter` column that overrides
+`trimming.adapter_r1` for that sample: a sequence, `auto` (fastp autodetection) or `off`
+(no adapter trimming). The check is always per sample.
+
+With a `loci.control_group`, `discover` refuses flagged control samples even in `warn` mode:
+their tiny library turns the one read added to every library into a huge RPM, so every
+locus looks as strong in the controls and nothing passes `min_enrichment` (seen on SRP301697,
+whose controls were long-RNA libraries labelled miRNA-Seq). It also refuses any group made
+only of flagged samples.
+
+To choose the adapter before a run, scan the raw reads with the same panel (an explicit step:
+it prints a suggestion, it changes nothing):
+
+```bash
+PYTHONPATH=src python -m smithhunter detect-adapter raw/sample1.fastq.gz   # --reads 200000
+```
+
+The panel (`ADAPTER_PANEL` in `src/smithhunter/libcheck.py`): TruSeq small RNA / NEXTflex,
+Illumina universal / NEBNext, QIAseq miRNA, the miRNA cloning linker `CTGTAGGCACCATCAAT`,
+Illumina small RNA v1.0 / v1.5, BGISEQ / MGI and poly(A). An adapter is suggested when its
+first 10 bases are in at least 20% of the reads; when one adapter contains another (QIAseq and
+the linker) the longer one is preferred.
+
 ## Outputs
 
 All paths are under `results/` (the `outdir` setting).
@@ -220,6 +261,7 @@ All paths are under `results/` (the `outdir` setting).
 | `origin/length_distribution.tsv` | the same, by read length |
 | `origin/read_origin.tsv.gz` | origin class of every unique read |
 | `qc/*.fastp.html` | trimming reports |
+| `collapsed/libraries.tsv` | per sample: reads after trimming, in the length range, raw reads, `kept_fraction`, `modal_length`, `adapter_found`, `flag` (`ok` / `low_kept`) |
 | `report/read_funnel.tsv` | reads left after each step, per sample |
 | `report/provenance.yaml` | config, software and conda pins, git commit and locus counts of the run |
 

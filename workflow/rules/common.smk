@@ -10,6 +10,10 @@ SH = f"PYTHONPATH={SRC} python -m smithhunter"
 TRIM = config.get("trimming", {})
 MIN_LEN = int(TRIM.get("min_length", 18))
 MAX_LEN = int(TRIM.get("max_length", 35))
+MIN_KEPT_FRACTION = float(TRIM.get("min_kept_fraction", 0.05))
+LOW_KEPT = TRIM.get("low_kept", "fail")
+if LOW_KEPT not in ("fail", "warn"):
+    raise ValueError("config: trimming.low_kept must be fail or warn")
 MAPPING = config.get("mapping", {})
 LOCI = config.get("loci", {})
 ASSIGNMENT = config.get("assignment") or {}
@@ -49,7 +53,8 @@ def load_samples(path):
         if not r.get("fq1"):
             raise ValueError(f"{path}: sample {name!r} has no fq1")
         samples[name] = {"fq1": r["fq1"].strip(), "fq2": (r.get("fq2") or "").strip(),
-                         "group": (r.get("group") or "").strip()}
+                         "group": (r.get("group") or "").strip(),
+                         "adapter": (r.get("adapter") or "").strip()}
     if not samples:
         raise ValueError(f"{path}: no samples")
     return samples
@@ -74,8 +79,17 @@ def fastp_args(wildcards, input, output):
         args += [f"-I {input.fq2}", "-O /dev/null", "--correction"]
         if TRIM.get("adapter_r2"):
             args.append(f"--adapter_sequence_r2 {TRIM['adapter_r2']}")
-    if TRIM.get("adapter_r1"):
-        args.append(f"--adapter_sequence {TRIM['adapter_r1']}")
+    # optional `adapter` column of the sample sheet, for studies mixing kits or mixing raw and
+    # already trimmed libraries: a sequence, `auto` (fastp autodetection) or `off` (no adapter
+    # trimming); empty -> trimming.adapter_r1
+    adapter = s["adapter"] or TRIM.get("adapter_r1") or "auto"
+    if adapter.lower() == "off":
+        args.append("--disable_adapter_trimming")
+    elif adapter.lower() != "auto":
+        if not set(adapter.upper()) <= set("ACGTN"):
+            raise ValueError(f"samples: adapter of {wildcards.sample!r} must be a sequence, "
+                             f"auto or off, got {adapter!r}")
+        args.append(f"--adapter_sequence {adapter}")
     args += [f"--length_required {max(10, GLOBAL_MIN - 2)}", "--trim_poly_g"]
     if TRIM.get("extra"):
         args.append(TRIM["extra"])
@@ -122,3 +136,18 @@ def genomes_of_set(name):
 
 AGO_SETS = [s for s in TARGET_SETS if set_mode(s) == "ago" and genomes_of_set(s)]
 BACTERIAL_SETS = [s for s in TARGET_SETS if set_mode(s) == "bacterial" and genomes_of_set(s)]
+
+
+def warn_flagged_libraries():
+    """At the end of a run, repeat the libraries flagged by `collapse` (trimming.low_kept: warn),
+    so that a result built on an untrimmed library is not read as a clean empty result."""
+    path = OUT / "collapsed/libraries.tsv"
+    if not path.exists():
+        return
+    with open(path) as fh:
+        flagged = [r for r in csv.DictReader(fh, delimiter="\t") if r.get("flag") == "low_kept"]
+    if flagged:
+        print("\nWARNING: " + ", ".join(f"{r['sample']} ({float(r['kept_fraction']):.1%} of reads "
+              f"in the length window)" for r in flagged) + " - see collapsed/libraries.tsv and "
+              "logs/collapse.log: results for these libraries are not trustworthy.\n",
+              file=sys.stderr)
