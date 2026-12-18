@@ -53,7 +53,8 @@ def load_samples(path):
         if not r.get("fq1"):
             raise ValueError(f"{path}: sample {name!r} has no fq1")
         samples[name] = {"fq1": r["fq1"].strip(), "fq2": (r.get("fq2") or "").strip(),
-                         "group": (r.get("group") or "").strip()}
+                         "group": (r.get("group") or "").strip(),
+                         "adapter": (r.get("adapter") or "").strip()}
     if not samples:
         raise ValueError(f"{path}: no samples")
     return samples
@@ -78,8 +79,17 @@ def fastp_args(wildcards, input, output):
         args += [f"-I {input.fq2}", "-O /dev/null", "--correction"]
         if TRIM.get("adapter_r2"):
             args.append(f"--adapter_sequence_r2 {TRIM['adapter_r2']}")
-    if TRIM.get("adapter_r1"):
-        args.append(f"--adapter_sequence {TRIM['adapter_r1']}")
+    # optional `adapter` column of the sample sheet, for studies mixing kits or mixing raw and
+    # already trimmed libraries: a sequence, `auto` (fastp autodetection) or `off` (no adapter
+    # trimming); empty -> trimming.adapter_r1
+    adapter = s["adapter"] or TRIM.get("adapter_r1") or "auto"
+    if adapter.lower() == "off":
+        args.append("--disable_adapter_trimming")
+    elif adapter.lower() != "auto":
+        if not set(adapter.upper()) <= set("ACGTN"):
+            raise ValueError(f"samples: adapter of {wildcards.sample!r} must be a sequence, "
+                             f"auto or off, got {adapter!r}")
+        args.append(f"--adapter_sequence {adapter}")
     args += [f"--length_required {max(10, GLOBAL_MIN - 2)}", "--trim_poly_g"]
     if TRIM.get("extra"):
         args.append(TRIM["extra"])

@@ -224,6 +224,17 @@ and, when one of a panel of known small RNA 3' adapters is in the long reads, th
 With `trimming.low_kept: warn` the run goes on, the sample is flagged (`flag` = `low_kept` in
 `collapsed/libraries.tsv`) and the warning is repeated at the end of the run.
 
+One study can mix kits, or raw and already trimmed libraries (SRP301697: 10 libraries at 22 nt,
+6 at 50 nt). The sample sheet takes an optional `adapter` column that overrides
+`trimming.adapter_r1` for that sample: a sequence, `auto` (fastp autodetection) or `off`
+(no adapter trimming). The check is always per sample.
+
+With a `loci.control_group`, `discover` refuses flagged control samples even in `warn` mode:
+their tiny library turns the one read added to every library into a huge RPM, so every
+locus looks as strong in the controls and nothing passes `min_enrichment` (seen on SRP301697,
+whose controls were long-RNA libraries labelled miRNA-Seq). It also refuses any group made
+only of flagged samples.
+
 To choose the adapter before a run, scan the raw reads with the same panel (an explicit step:
 it prints a suggestion, it changes nothing):
 

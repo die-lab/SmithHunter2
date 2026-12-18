@@ -124,3 +124,26 @@ def test_adapter_in_a_minority_of_reads_is_still_named(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "0 of 1000 reads (0.0%)" in err
     assert f"41% of the 1000 reads outside the window carry the 3' adapter {TRUSEQ}" in err
+
+
+def test_flagged_control_libraries_are_refused_by_discover(tmp_path):
+    """SRP301697-like: the control libraries are long-RNA libraries (0% in the window). Kept
+    with trimming.low_kept: warn, they would make every enrichment ~0; discover refuses them."""
+    from test_structural import inputs
+
+    from smithhunter.loci import discover
+    alignments, counts, libs, genomes, contigs = inputs(tmp_path)
+    args = (alignments, counts, libs, genomes, contigs)
+    groups = {"s1": "infected", "s2": "tet"}
+    open(libs, "w").write("sample\treads_in\treads_kept\tflag\n"
+                          "s1\t200\t101\tok\ns2\t200\t100\tok\n")
+    discover(*args, min_rpm=5, groups=groups, control_group="tet")            # all ok: runs
+    open(libs, "w").write("sample\treads_in\treads_kept\tflag\n"
+                          "s1\t200\t101\tok\ns2\t200\t100\tlow_kept\n")
+    with pytest.raises(ValueError, match="enrichment over the controls would be meaningless"):
+        discover(*args, min_rpm=5, groups=groups, control_group="tet")
+    # a whole non-control group flagged is refused too
+    with pytest.raises(ValueError, match="group 'b': every sample"):
+        discover(*args, min_rpm=5, groups={"s1": "a", "s2": "b"}, min_samples_scope="group")
+    # without groups the per-sample flag is left to collapse (warn mode chosen by the user)
+    discover(*args, min_rpm=5)
