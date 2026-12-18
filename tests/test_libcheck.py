@@ -112,3 +112,15 @@ def test_without_fastp_reports_the_trimmed_reads_are_the_reference(tmp_path):
     rng = random.Random(8)
     row = run_collapse(tmp_path, [rand_seq(rng, 21) for _ in range(30)])
     assert row["raw_reads"] == "30" and row["flag"] == "ok"
+
+
+def test_adapter_in_a_minority_of_reads_is_still_named(tmp_path, capsys):
+    """SRP424029-like: TruSeq in 41% of the reads, the rest are long inserts that never reach
+    the adapter. The guard rests on the kept fraction; the panel only names the fix."""
+    rng = random.Random(9)
+    seqs = untrimmed(rng, TRUSEQ, 410) + [rand_seq(rng, 50) for _ in range(590)]
+    with pytest.raises(SystemExit):
+        run_collapse(tmp_path, seqs, raw=1000)
+    err = capsys.readouterr().err
+    assert "0 of 1000 reads (0.0%)" in err
+    assert f"41% of the 1000 reads outside the window carry the 3' adapter {TRUSEQ}" in err
